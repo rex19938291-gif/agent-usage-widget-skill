@@ -2,7 +2,7 @@
 
 繁體中文 | [English](#english)
 
-這是一個 Agent Skills 格式的本機 skill，可安裝到 Claude Code 或 Codex。它會在 macOS 安裝一個本機桌面小工具，讓你用百分比快速查看 Claude 與 Codex 的可用額度。安裝後，也可以在支援 skills 的對話中呼叫 `/agent-usage-widget-skill`，直接回報目前剩餘用量百分比。
+這是一個 Agent Skills 格式的本機 skill，可安裝到 Claude Code 或 Codex。它會在 macOS 安裝一個本機桌面小工具，讓你用百分比快速查看 Claude 與 Codex 的可用額度；若本機裝有 Antigravity CLI（`agy`），也會顯示 Gemini 的 5 小時與 1 週額度（透過 `agy` 的 `/usage` 指令查詢，不耗額度）。安裝後，也可以在支援 skills 的對話中呼叫 `/agent-usage-widget-skill`，直接回報目前剩餘用量百分比。
 
 小工具會固定在桌面左上角，保持在一般應用程式視窗下方，不會永遠蓋在瀏覽器或其他工作視窗上。資料只從你的本機環境讀取；Claude cookie、token、org ID 不會被輸出、寫入 repo、寫入快取或傳送給第三方，只會在記憶體中用於呼叫 Claude 官方 usage API。
 
@@ -178,7 +178,7 @@ checkpoint 可能包含本機路徑與任務細節，預設已加入 `.gitignore
 
 ## English
 
-Agent Skills-compatible skill for Claude Code and Codex. It installs a local macOS desktop widget that shows Claude and Codex quota availability as percentages. When invoked as `/agent-usage-widget-skill`, it can also report current local remaining percentages and recovery-to-100% times if the active agent environment can access the same Mac home directory and Keychain.
+Agent Skills-compatible skill for Claude Code and Codex. It installs a local macOS desktop widget that shows Claude and Codex quota availability as percentages (plus Gemini 5-hour and weekly quota when the Antigravity CLI `agy` is installed, read via its `/usage` command at no quota cost). When invoked as `/agent-usage-widget-skill`, it can also report current local remaining percentages and recovery-to-100% times if the active agent environment can access the same Mac home directory and Keychain.
 
 ## Public Safety Summary
 

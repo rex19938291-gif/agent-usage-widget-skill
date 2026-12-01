@@ -50,6 +50,9 @@ const TEXT = {
     locale: "zh-TW",
     codexTitle: "Codex 可用額度",
     claudeTitle: "Claude 可用額度",
+    geminiTitle: "Gemini 可用額度",
+    geminiFailed: (error) => `Gemini 上次查詢失敗：${error}`,
+    geminiQuerying: "（背景查詢中）",
     fiveHour: "5 小時",
     oneWeek: "1 週",
     noLimitOnPlan: "此方案無此限制",
@@ -65,6 +68,9 @@ const TEXT = {
     locale: "en-US",
     codexTitle: "Codex quota left",
     claudeTitle: "Claude quota left",
+    geminiTitle: "Gemini quota left",
+    geminiFailed: (error) => `Gemini last query failed: ${error}`,
+    geminiQuerying: " (querying in background)",
     fiveHour: "5 hours",
     oneWeek: "1 week",
     noLimitOnPlan: "no such limit on this plan",
@@ -1309,11 +1315,370 @@ function buildText(summary) {
     lines.push(T.claudeReadFailed(c.official.error));
   }
   if (x.official?.error) lines.push(`Codex: ${x.official.error}`);
+  // Gemini 區塊只在本機找得到 agy 時出現；沒裝就整段省略、不報錯。
+  const g = summary.gemini;
+  if (g?.installed) {
+    const geminiRemaining = g.fiveHour?.remainingPercent;
+    const querying = ["started", "running", "queued"].includes(g.refresh) || ["queued", "running"].includes(g.attemptState);
+    const geminiWeekRemaining = g.week?.remainingPercent;
+    lines.push(
+      T.geminiTitle + (g.observedAt ? T.dataAge(formatAge(nowMs - Date.parse(g.observedAt))) : "") + (querying ? T.geminiQuerying : ""),
+      `${T.fiveHour} ${formatPercent(geminiRemaining)} ${recoveryText(g.fiveHour?.resetsAt, geminiRemaining, false, true)}`,
+      `${T.oneWeek} ${formatPercent(geminiWeekRemaining)} ${recoveryText(g.week?.resetsAt, geminiWeekRemaining, false, true)}`,
+    );
+    if (g.lastError) lines.push(T.geminiFailed(g.lastError));
+    else if (g.error && g.error !== "gemini_no_data") lines.push(`Gemini: ${g.error}`);
+  }
   return lines.join("\n");
 }
 
+// ===== Gemini（Antigravity）額度 =====
+// 來源只有本機 Antigravity CLI（agy）的內建指令 `agy -p "/usage" --output-format json`：
+// 它不呼叫模型（用量全 0）、約 3–4 秒、不消耗額度。取 command.data.groups 裡
+// name 為 "Gemini Models" 那組的 buckets，以 window 欄位（"5h"／"weekly"）辨識，不靠順序或 id。
+// 仍不讓 60 秒循環等待 agy：需要刷新時另開脫離的背景程序（--gemini-worker），有鎖、一次只跑一個、
+// 30 秒逾時。快取只存各視窗剩餘百分比、重設時間、觀測時間與嘗試狀態，不存原始回覆。
+const GEMINI_CACHE = path.join(CACHE_DIR, "gemini-quota.json");
+const GEMINI_LOCK = path.join(CACHE_DIR, "gemini-quota.lock");
+const GEMINI_POLL_MS = 10 * 60 * 1000;      // 背景最多每 10 分鐘查一次（失敗也算）
+const GEMINI_MANUAL_MS = 60 * 1000;         // 按刷新最快每 60 秒一次
+const GEMINI_MAX_AGE_MS = 30 * 60 * 1000;   // 觀測超過 30 分鐘就顯示為未知
+let GEMINI_TIMEOUT_MS = 30 * 1000;          // 查詢逾時，確實結束整個子程序群組
+const GEMINI_MAX_OUTPUT = 1024 * 1024;
+const GEMINI_GROUP_NAME = "Gemini Models";
+
+let AGY_CANDIDATES = [path.join(HOME, ".local/bin/agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
+function resolveAgyPath() {
+  const usable = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+  // 明確指定 AGY_BIN 時只認它；指定錯了就當作沒有安裝，不再猜別的位置。
+  if (process.env.AGY_BIN) return path.isAbsolute(process.env.AGY_BIN) && usable(process.env.AGY_BIN) ? process.env.AGY_BIN : null;
+  for (const candidate of AGY_CANDIDATES) if (usable(candidate)) return candidate;
+  return null;
+}
+
+function readGeminiCache() {
+  try {
+    const data = JSON.parse(fs.readFileSync(GEMINI_CACHE, "utf8"));
+    return data && typeof data === "object" ? data : {};
+  } catch { return {}; }
+}
+
+// 先寫暫存檔再改名，讀的一方永遠看到完整檔案。
+// 只保留白名單欄位：舊版留下的其他欄位（例如以前的 groups）不會被一路帶著寫回。
+const GEMINI_CACHE_KEYS = ["lastAttemptAt", "attemptState", "attemptReason", "attemptId", "attemptError", "queueId", "observedAt", "windows", "finishedAt"];
+function writeGeminiCache(input) {
+  const data = {};
+  for (const key of GEMINI_CACHE_KEYS) if (input?.[key] !== undefined) data[key] = input[key];
+  fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+  const temp = `${GEMINI_CACHE}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
+  fs.renameSync(temp, GEMINI_CACHE);
+}
+
+// 快取裡的時間可能壞掉（超出範圍、不是數字）：一律當成沒有，絕不讓轉換拋錯拖垮整份報告。
+function isoOrNull(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function validMsOrZero(ms) {
+  return isoOrNull(ms) ? Number(ms) : 0;
+}
+
+function geminiObservedMs(cache) {
+  const at = typeof cache?.observedAt === "string" ? Date.parse(cache.observedAt) : NaN;
+  return Number.isFinite(at) && isoOrNull(at) ? at : null;
+}
+
+// 決定這一輪要不要刷新；回傳原因字串或 null。規則比照 Codex app-server：
+// 背景每 10 分鐘最多一次、手動最快 60 秒一次，失敗也算一次嘗試。純函式，方便離線測試。
+function geminiRefreshReason(cache, { explicit = false, manual = false, at = Date.now() } = {}) {
+  if (explicit) return "explicit";
+  const lastAttemptAt = validMsOrZero(cache?.lastAttemptAt);
+  // 時鐘倒退造成的「未來」嘗試也算剛試過。
+  const sinceAttempt = lastAttemptAt ? Math.abs(at - lastAttemptAt) : Infinity;
+  const observed = geminiObservedMs(cache);
+  const observedAge = observed === null ? Infinity : at - observed;
+  const cacheRecent = observedAge >= -5000 && observedAge < GEMINI_POLL_MS;
+  if (!manual && cacheRecent) return null;
+  if (sinceAttempt < (manual ? GEMINI_MANUAL_MS : GEMINI_POLL_MS)) return null;
+  return manual ? "manual" : "poll";
+}
+
+// 解析 /usage 的輸出。只認 "Gemini Models" 組；以 window 欄位分 5 小時與 1 週。
+// 重設時間是 1970（或更早）代表該視窗未使用、沒有意義，當作沒有這個視窗。格式不符一律當失敗。
+function parseAgyUsage(stdout) {
+  let outer;
+  try { outer = JSON.parse(stdout); } catch { return { error: "agy_bad_output" }; }
+  if (!outer || typeof outer !== "object") return { error: "agy_bad_output" };
+  if (outer.status !== "SUCCESS") return { error: "agy_not_success" };
+  const groups = outer.command?.data?.groups;
+  if (!Array.isArray(groups)) return { error: "agy_bad_output" };
+  const group = groups.find(item => item && typeof item === "object" && item.name === GEMINI_GROUP_NAME);
+  if (!group || !Array.isArray(group.buckets)) return { error: "agy_no_gemini_group" };
+  const windows = { fiveHour: null, week: null };
+  for (const bucket of group.buckets) {
+    if (!bucket || typeof bucket !== "object") continue;
+    const key = bucket.window === "5h" ? "fiveHour" : bucket.window === "weekly" ? "week" : null;
+    if (!key) continue;
+    const fraction = typeof bucket.remaining_fraction === "number" ? bucket.remaining_fraction : NaN;
+    const resetsMs = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : NaN;
+    if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
+    if (!Number.isFinite(resetsMs) || resetsMs <= 86400000) continue;
+    windows[key] = { remainingPercent: Math.round(fraction * 1000) / 10, resetsAt: Math.round(resetsMs / 1000) };
+  }
+  if (!windows.fiveHour && !windows.week) return { error: "agy_no_gemini_windows" };
+  return { gemini: windows };
+}
+
+// 子程序不轉送任何代理或 API 金鑰類環境變數，只給最少的幾個。
+function agyChildEnv(agy) {
+  const env = { HOME, PATH: [path.dirname(agy), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":") };
+  for (const key of ["USER", "LOGNAME", "TMPDIR", "LANG"]) if (process.env[key]) env[key] = process.env[key];
+  return env;
+}
+
+function runAgyUsage(agy) {
+  return new Promise(resolve => {
+    let cwd;
+    try { cwd = fs.mkdtempSync(path.join(require("os").tmpdir(), "agent-usage-widget-gemini-")); }
+    catch { return resolve({ error: "agy_failed" }); }
+    const args = ["-p", "/usage", "--output-format", "json"];
+    let child, settled = false, resolved = false, exitCode, out = "", received = 0, result = null;
+    let killTimer = null, exitTimer = null;
+    const cleanupDir = () => { try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {} };
+    // agy 自成一個程序群組，逾時就整組結束，連它開的輔助程序一起。
+    const killGroup = signal => { if (!child?.pid) return; try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch {} } };
+    const done = () => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timer); clearTimeout(killTimer); clearTimeout(exitTimer);
+      cleanupDir();
+      resolve(result);
+    };
+    // 逾時、輸出過大或啟動失敗：先請整組結束，3 秒後強制結束，再等 1 秒收尾。
+    const abort = value => {
+      if (settled) return;
+      settled = true;
+      result = value;
+      killGroup("SIGTERM");
+      killTimer = setTimeout(() => { killGroup("SIGKILL"); setTimeout(done, 1000); }, 3000);
+    };
+    // agy 正常結束：用它的結束碼與已收到的輸出判斷。
+    const complete = () => {
+      if (settled) return done();
+      settled = true;
+      result = exitCode === 0 ? parseAgyUsage(out) : { error: "agy_exit_nonzero" };
+      done();
+    };
+    const timer = setTimeout(() => abort({ error: "agy_timeout" }), GEMINI_TIMEOUT_MS);
+    try {
+      child = spawn(agy, args, { cwd, env: agyChildEnv(agy), stdio: ["ignore", "pipe", "ignore"], detached: true });
+    } catch { clearTimeout(timer); cleanupDir(); return resolve({ error: "agy_failed" }); }
+    child.on("error", () => abort({ error: "agy_failed" }));
+    child.stdout.on("data", chunk => {
+      received += chunk.length;
+      if (received > GEMINI_MAX_OUTPUT) return abort({ error: "agy_bad_output" });
+      if (!settled) out += chunk.toString("utf8");
+    });
+    child.once("exit", code => {
+      exitCode = code;
+      // 主程序結束後清掉同群組殘留的輔助程序；它們若握著輸出管線，最多再等 3 秒。
+      killGroup("SIGKILL");
+      exitTimer = setTimeout(complete, 3000);
+    });
+    child.once("close", code => {
+      if (exitCode === undefined) exitCode = code;
+      complete();
+    });
+  });
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+
+function geminiLockHeld(at = Date.now()) {
+  try {
+    const lock = JSON.parse(fs.readFileSync(GEMINI_LOCK, "utf8"));
+    const age = at - Number(lock?.startedAt);
+    return processAlive(Number(lock?.pid)) && Number.isFinite(age) && age < GEMINI_TIMEOUT_MS + 30000;
+  } catch { return false; }
+}
+
+// 用 O_EXCL 建鎖檔；鎖的主人已死或超過逾時加 30 秒就視為遺棄，清掉再搶一次。
+function acquireGeminiLock() {
+  fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+  for (let tries = 0; tries < 2; tries += 1) {
+    // 先把鎖資訊完整寫進暫存檔，再用硬連結一次放到鎖檔位置（已存在就失敗）：
+    // 別人永遠不會讀到空的或寫一半的鎖檔。
+    const temp = `${GEMINI_LOCK}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: "wx", mode: 0o600 });
+      fs.linkSync(temp, GEMINI_LOCK);
+      return true;
+    } catch (error) {
+      if (error?.code !== "EEXIST" || geminiLockHeld()) return false;
+      try { fs.unlinkSync(GEMINI_LOCK); } catch {}
+    } finally {
+      try { fs.unlinkSync(temp); } catch {}
+    }
+  }
+  return false;
+}
+
+function releaseGeminiLock() {
+  try {
+    const lock = JSON.parse(fs.readFileSync(GEMINI_LOCK, "utf8"));
+    if (Number(lock?.pid) === process.pid) fs.unlinkSync(GEMINI_LOCK);
+  } catch {}
+}
+
+// 一次完整查詢：拿鎖 → 記下嘗試（失敗也算一次） → 跑 agy → 只有仍是自己的嘗試才寫回結果。
+async function runGeminiRefresh(reason, queueId = null) {
+  const agy = resolveAgyPath();
+  if (!agy) return { error: "agy_missing" };
+  if (!acquireGeminiLock()) return { error: "gemini_busy" };
+  process.once("exit", releaseGeminiLock);
+  const attemptId = crypto.randomUUID();
+  try {
+    const before = readGeminiCache();
+    // 拿到鎖之後再確認一次：背景工作只執行「自己被排進來的那一次」；若期間已有別的查詢跑過，
+    // 就不再查，間隔規則不會因為兩個程序同時起跑而被繞過。
+    if (queueId !== null && !(before.attemptState === "queued" && before.queueId === queueId)) return { error: "gemini_superseded" };
+    writeGeminiCache({ ...before, lastAttemptAt: Date.now(), attemptId, attemptState: "running", attemptReason: reason, attemptError: null });
+    const answer = await runAgyUsage(agy);
+    const latest = readGeminiCache();
+    if (latest.attemptId !== attemptId) return { error: "gemini_superseded" };
+    if (answer?.gemini) {
+      writeGeminiCache({ ...latest, attemptState: "succeeded", attemptError: null, observedAt: new Date().toISOString(), windows: answer.gemini, finishedAt: Date.now() });
+      return { ok: true };
+    }
+    writeGeminiCache({ ...latest, attemptState: "failed", attemptError: answer?.error || "agy_failed", finishedAt: Date.now() });
+    return { error: answer?.error || "agy_failed" };
+  } finally {
+    releaseGeminiLock();
+  }
+}
+
+// 背景刷新：先在快取記下嘗試時間（避免下一輪 60 秒循環重複開），再開脫離的工作程序。
+// 工作程序的 stdio 全部丟棄，小工具等的管線不會被它占住。
+function startGeminiBackgroundRefresh(reason) {
+  if (geminiLockHeld()) return Promise.resolve("running");
+  const queueId = crypto.randomUUID();
+  // 啟動失敗就直接記為失敗（失敗也算一次嘗試），不讓畫面一直停在「查詢中」。
+  const markStartFailed = () => {
+    try {
+      const latest = readGeminiCache();
+      if (latest.queueId === queueId && latest.attemptState === "queued") {
+        writeGeminiCache({ ...latest, attemptState: "failed", attemptError: "gemini_worker_start_failed", finishedAt: Date.now() });
+      }
+    } catch {}
+  };
+  try {
+    const cache = readGeminiCache();
+    writeGeminiCache({ ...cache, lastAttemptAt: Date.now(), attemptState: "queued", attemptReason: reason, queueId });
+    const env = { HOME, PATH: ["/usr/bin", "/bin"].join(":") };
+    for (const key of ["USER", "LOGNAME", "TMPDIR", "LANG", "AGENT_USAGE_WIDGET_DIR", "AGY_BIN"]) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+    const child = spawn(process.execPath, [__filename, "--gemini-worker", `--gemini-reason=${reason}`, `--gemini-queue=${queueId}`], {
+      cwd: CACHE_DIR, env, stdio: "ignore", detached: true,
+    });
+    child.unref();
+    // spawn 的錯誤事件在下一個事件迴圈前送出；等到那之後才回報結果。
+    return new Promise(resolve => {
+      let failed = false;
+      child.on("error", () => { failed = true; markStartFailed(); });
+      setImmediate(() => resolve(failed ? "start_failed" : "started"));
+    });
+  } catch { markStartFailed(); return Promise.resolve("start_failed"); }
+}
+
+// 對外只給語言中立的數字與時間；觀測超過 30 分鐘就全部未知，
+// 各視窗重設時間已過就該視窗未知，不能假設回滿。
+function buildGeminiView(cache, refresh, at = Date.now()) {
+  const observed = geminiObservedMs(cache);
+  const empty = { remainingPercent: null, resetsAt: null };
+  const view = {
+    installed: true,
+    source: "agy_usage",
+    available: false,
+    observedAt: observed === null ? null : new Date(observed).toISOString(),
+    fiveHour: { ...empty },
+    week: { ...empty },
+    attemptState: typeof cache?.attemptState === "string" ? cache.attemptState : null,
+    lastAttemptAt: isoOrNull(cache?.lastAttemptAt),
+    lastError: cache?.attemptState === "failed" ? (cache.attemptError || "agy_failed") : null,
+    refresh: refresh || null,
+    error: null,
+  };
+  // 排隊或執行中卻已超過逾時加 30 秒：工作程序已不在，不再顯示「查詢中」。
+  const attemptAt = validMsOrZero(cache?.lastAttemptAt);
+  if (["queued", "running"].includes(view.attemptState) && (!attemptAt || at - attemptAt > GEMINI_TIMEOUT_MS + 30000)) view.attemptState = "abandoned";
+  const windows = cache?.windows;
+  if (observed === null || !windows || typeof windows !== "object") {
+    view.error = view.lastError || "gemini_no_data";
+    return view;
+  }
+  if (at - observed < -5000 || at - observed > GEMINI_MAX_AGE_MS) {
+    view.error = "stale_usage";
+    return view;
+  }
+  let usable = 0, passed = 0;
+  for (const key of ["fiveHour", "week"]) {
+    const remaining = Number(windows[key]?.remainingPercent);
+    const resetsAt = Number(windows[key]?.resetsAt);
+    if (!windows[key] || !Number.isFinite(remaining) || !Number.isFinite(resetsAt)) continue;
+    if (resetsAt * 1000 <= at) { passed += 1; continue; }
+    view[key] = { remainingPercent: Math.max(0, Math.min(100, remaining)), resetsAt };
+    usable += 1;
+  }
+  view.available = usable > 0;
+  if (!usable) view.error = passed ? "gemini_reset_passed" : "gemini_no_data";
+  return view;
+}
+
+// 任何意外都只讓 Gemini 區塊變成未知，絕不讓 Claude／Codex 的報告跟著失敗。
+async function summarizeGemini() {
+  try { return await summarizeGeminiUnsafe(); }
+  catch { return { installed: true, source: "agy_usage", available: false, fiveHour: { remainingPercent: null, resetsAt: null }, week: { remainingPercent: null, resetsAt: null }, error: "gemini_failed" }; }
+}
+
+async function summarizeGeminiUnsafe() {
+  if (!resolveAgyPath()) return { installed: false };
+  const explicit = process.argv.includes("--refresh-gemini");
+  let cache = readGeminiCache();
+  const reason = geminiRefreshReason(cache, { explicit, manual: MANUAL_REFRESH });
+  let refresh = null;
+  if (reason === "explicit") {
+    // 明確指令：在前景等這一次查詢（同一把鎖、同樣逾時），結果直接反映在輸出。
+    const outcome = await runGeminiRefresh("explicit");
+    refresh = outcome.ok ? "live" : outcome.error;
+    cache = readGeminiCache();
+  } else if (reason) {
+    refresh = await startGeminiBackgroundRefresh(reason);
+    cache = readGeminiCache();
+  } else if (geminiLockHeld()) {
+    refresh = "running";
+  }
+  return buildGeminiView(cache, refresh);
+}
+
+async function geminiWorkerMain() {
+  const flag = process.argv.find(arg => arg.startsWith("--gemini-reason="));
+  const queue = process.argv.find(arg => arg.startsWith("--gemini-queue="));
+  // 雙保險：無論如何不讓背景程序活過逾時加 20 秒。
+  setTimeout(() => process.exit(1), GEMINI_TIMEOUT_MS + 20000).unref();
+  await runGeminiRefresh(flag ? flag.slice("--gemini-reason=".length) : "background", queue ? queue.slice("--gemini-queue=".length) : "");
+}
+
 async function main() {
-  const [claude, codex] = await Promise.all([summarizeClaude(), summarizeCodex()]);
+  if (process.argv.includes("--gemini-worker")) return geminiWorkerMain();
+  const [claude, codex, gemini] = await Promise.all([summarizeClaude(), summarizeCodex(), summarizeGemini()]);
   const summary = enforceFreshUsage({
     generatedAt: new Date().toISOString(),
     windows: {
@@ -1322,6 +1687,7 @@ async function main() {
     },
     claude,
     codex,
+    gemini,
   });
 
   if (process.argv.includes("--text")) {
@@ -1478,7 +1844,10 @@ PLIST
 cat > "$INSTALL_DIR/Sources/AgentUsageWidget/main.swift" <<'SWIFT'
 import AppKit
 
-struct UsageSummary: Decodable { let generatedAt: String; let claude: ClaudeSummary; let codex: CodexSummary }
+struct UsageSummary: Decodable { let generatedAt: String; let claude: ClaudeSummary; let codex: CodexSummary; let gemini: GeminiSummary? }
+// Gemini（Antigravity）：只有本機找得到 agy 時 installed 才是 true；舊版腳本沒有這個鍵就整塊不顯示。
+struct GeminiSummary: Decodable { let installed: Bool?; let available: Bool?; let observedAt: String?; let fiveHour: GeminiLimit?; let week: GeminiLimit?; let attemptState: String?; let refresh: String?; let error: String? }
+struct GeminiLimit: Decodable { let remainingPercent: Double?; let resetsAt: Double? }
 struct ClaudeSummary: Decodable { let official: ClaudeOfficial? }
 struct ClaudeOfficial: Decodable { let source: String?; let available: Bool?; let fetchedAt: String?; let cache: String?; let error: String?; let fiveHour: ClaudeLimit?; let weekAll: ClaudeLimit?; let weekScoped: ClaudeScopedLimit? }
 struct ClaudeLimit: Decodable { let usedPercent: Double?; let resetsAt: Double? }
@@ -1534,17 +1903,18 @@ enum Language: String, CaseIterable {
 // Every user-visible string in one place. Because Strings has no defaults, the compiler
 // refuses a language that is missing a field — a translation cannot be left half-done.
 struct Strings {
+    // Section headings are just the service name: the bar already says "what is left", so
+    // repeating "quota left" on every block was noise.
     let codexTitle: String
     let claudeTitle: String
-    let remainingHeader: String
-    let resetHeader: String
+    let geminiTitle: String
+    // Gemini 查詢很慢，在背景跑；標題右側說明正在查，而不是看起來像壞掉。
+    let geminiQuerying: String
     let fiveHour: String
     let oneWeek: String
-    // A fully recovered window often has no next reset timestamp; explain that state
-    // instead of rendering it as missing data.
-    let already100: String
-    // The plan has no such window at all, which is not the same as failing to read it.
-    let noWindowOnPlan: String
+    // Reset times inside the next day read as "in 4h"; anything later as a date.
+    let minutesLater: (Int) -> String
+    let hoursLater: (Int) -> String
     let updating: String
     let updateFailed: String
     let lastUpdated: (String) -> String
@@ -1568,20 +1938,20 @@ struct Strings {
     let scriptLang: String
 
     static let zhHant = Strings(
-        codexTitle: "Codex 可用額度",
-        claudeTitle: "Claude 可用額度",
-        remainingHeader: "剩餘",
-        resetHeader: "重置時間",
+        codexTitle: "Codex",
+        claudeTitle: "Claude",
+        geminiTitle: "Gemini",
+        geminiQuerying: "查詢中",
         fiveHour: "5 小時",
         oneWeek: "1 週",
-        already100: "已是 100%",
-        noWindowOnPlan: "方案無此窗",
+        minutesLater: { "\($0) 分後" },
+        hoursLater: { "\($0) 小時後" },
         updating: "更新中…",
         updateFailed: "更新失敗",
         lastUpdated: { "更新 \($0)" },
-        dataTime: { " · 資料 \($0)" },
-        recordedTime: { "Codex · 最後紀錄 \($0)" },
-        staleData: " · 資料過時",
+        dataTime: { $0 },
+        recordedTime: { "紀錄 \($0)" },
+        staleData: "舊資料",
         refreshTooltip: "重新抓取數據",
         refreshNow: "立即刷新",
         listSeparator: "、",
@@ -1599,20 +1969,20 @@ struct Strings {
     )
 
     static let english = Strings(
-        codexTitle: "Codex quota left",
-        claudeTitle: "Claude quota left",
-        remainingHeader: "Remaining",
-        resetHeader: "Resets",
+        codexTitle: "Codex",
+        claudeTitle: "Claude",
+        geminiTitle: "Gemini",
+        geminiQuerying: "querying",
         fiveHour: "5 hours",
         oneWeek: "1 week",
-        already100: "At 100%",
-        noWindowOnPlan: "Not on plan",
+        minutesLater: { "in \($0)m" },
+        hoursLater: { "in \($0)h" },
         updating: "Updating…",
         updateFailed: "Update failed",
         lastUpdated: { "Updated \($0)" },
-        dataTime: { " · data \($0)" },
-        recordedTime: { "Codex · recorded \($0)" },
-        staleData: " · stale",
+        dataTime: { $0 },
+        recordedTime: { "recorded \($0)" },
+        staleData: "stale",
         refreshTooltip: "Fetch the latest numbers",
         refreshNow: "Refresh now",
         listSeparator: ", ",
@@ -1642,36 +2012,54 @@ struct Strings {
 }
 
 // One source of truth for the layout grid: every row is the same height and the same
-// pitch apart, and both sections derive from the same paddings, so no gap can drift.
+// pitch apart, and all sections derive from the same paddings, so no gap can drift.
+// Compact glass layout (2026-12): each row is label | capsule bar | reset hint | percent.
 private enum Metrics {
-    static let width: CGFloat = 364
-    static let padding: CGFloat = 18
-    static let topPadding: CGFloat = 14
-    static let titleHeight: CGFloat = 18
-    static let titleGap: CGFloat = 8
-    static let sectionGap: CGFloat = 10
-    static let rowHeight: CGFloat = 26
-    static let rowPitch: CGFloat = 28
+    // Everything scales with the menu bar's own font size, read at run time: the smallest
+    // text on the panel is never smaller than the menu bar text. The grid was designed at
+    // a 10.5pt base, so each dimension is that design value times base / 10.5.
+    static func pt(_ value: CGFloat) -> CGFloat { (value * TypeScale.scale).rounded() }
+    static let width: CGFloat = pt(252)
+    static let padding: CGFloat = pt(12)
+    // Also the bottom padding: the last row sits exactly this far above the bottom edge.
+    static let topPadding: CGFloat = pt(10)
+    static let titleHeight: CGFloat = pt(14)
+    static let titleGap: CGFloat = pt(3)
+    static let sectionGap: CGFloat = pt(5)
+    static let rowHeight: CGFloat = pt(14)
+    static let rowPitch: CGFloat = pt(16)
+    static let cornerRadius: CGFloat = pt(16)
+    // Compact target from the original design (200pt at the 10.5pt base), scaled alike.
+    static let heightTarget: CGFloat = pt(200)
 
-    // Section titles are the longest strings that vary by language ("Codex quota left" plus
-    // a data-age suffix), so they get their own width instead of a literal at each use site.
-    static let titleWidth: CGFloat = 160
-    static let claudeTitleWidth: CGFloat = width - 2 * padding
-    // Clamp for the status text, which is measured rather than fixed; past this it would
-    // collide with the section title on its left.
-    static let statusMaxWidth: CGFloat = 140
-    static let labelWidth: CGFloat = 96
-    static let percentX: CGFloat = 146
-    static let percentWidth: CGFloat = 68
-    static let resetX: CGFloat = 222
-    // Fits a complete fixed-width reset timestamp such as "08/31 23:00" at row size.
-    static let resetWidth: CGFloat = 124
+    // Text columns are sized from the longest string they must hold in either language,
+    // measured in the font actually drawn, so a bigger menu bar font never truncates.
+    private static func fit(_ texts: [String], _ font: NSFont) -> CGFloat {
+        ceil(texts.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 4
+    }
+    private static let both = [Strings.zhHant, Strings.english]
 
-    // Column captions sit under the top title row and label both sections' columns at once.
-    static let colHeaderHeight: CGFloat = 13
-    static let colHeaderGap: CGFloat = 5
-    static var colHeaderTop: CGFloat { topPadding + titleHeight + colHeaderGap }
-    static var codexRowsTop: CGFloat { colHeaderTop + colHeaderHeight + colHeaderGap }
+    // Header row: service name on the left; on the Codex row the right side carries the
+    // panel-wide status text and the refresh icon, on the others the data time.
+    static let iconSize: CGFloat = pt(12)
+    static let statusMaxWidth: CGFloat = fit(both.flatMap { [$0.updating, $0.updateFailed, $0.lastUpdated("23:59")] }, Fonts.meta)
+    // Codex title carries an optional inline suffix ("· stale", "· recorded 23:59").
+    static let titleWidth: CGFloat = width - 2 * padding - statusMaxWidth - iconSize - pt(6)
+    static let nameWidth: CGFloat = pt(120)
+    static let metaWidth: CGFloat = fit(both.flatMap { [$0.dataTime("23:59"), $0.staleData, $0.geminiQuerying] }, Fonts.meta)
+
+    // Row columns, left to right.
+    static let labelX: CGFloat = padding
+    static let labelWidth: CGFloat = max(pt(44), fit(both.flatMap { [$0.fiveHour, $0.oneWeek] } + ["Sonnet"], Fonts.rowLabel))
+    static let barX: CGFloat = labelX + labelWidth + pt(4)
+    static let barHeight: CGFloat = pt(4)
+    static let percentWidth: CGFloat = fit(["100%"], Fonts.percent)
+    static let percentX: CGFloat = width - padding - percentWidth
+    static let resetWidth: CGFloat = fit(both.flatMap { [$0.minutesLater(59), $0.hoursLater(23)] } + ["12/31"], Fonts.reset)
+    static let resetX: CGFloat = percentX - pt(4) - resetWidth
+    static let barWidth: CGFloat = resetX - pt(6) - barX
+
+    static var codexRowsTop: CGFloat { topPadding + titleHeight + titleGap }
     // 2 when the Codex plan has a 5-hour window (or it is still unknown), 1 when the live
     // data says the plan has none: the 5-hour row is then removed and everything below it,
     // plus the panel's own height, moves up by one row pitch.
@@ -1679,21 +2067,177 @@ private enum Metrics {
     static var dividerTop: CGFloat { codexRowsTop + rowPitch * CGFloat(codexRowCount - 1) + rowHeight + sectionGap }
     static var claudeTitleTop: CGFloat { dividerTop + 1 + sectionGap }
     static var claudeRowsTop: CGFloat { claudeTitleTop + titleHeight + titleGap }
-    static var height: CGFloat { claudeRowsTop + rowPitch * 2 + rowHeight + topPadding }
+    static var claudeBottom: CGFloat { claudeRowsTop + rowPitch * 2 + rowHeight }
+    // Gemini 區塊（分隔線、標題、5 小時與 1 週兩行）只在本機有 agy 時加在 Claude 下方。
+    static var geminiVisible: Bool = false
+    static var geminiDividerTop: CGFloat { claudeBottom + sectionGap }
+    static var geminiTitleTop: CGFloat { geminiDividerTop + 1 + sectionGap }
+    static var geminiRowsTop: CGFloat { geminiTitleTop + titleHeight + titleGap }
+    static var height: CGFloat { (geminiVisible ? geminiRowsTop + rowPitch + rowHeight : claudeBottom) + topPadding }
+    static var lastRowIndex: Int { geminiVisible ? 6 : 4 }
 
     // AppKit's origin is bottom-left; the grid above is written top-down.
     static func flip(_ top: CGFloat, _ height: CGFloat) -> CGFloat { self.height - top - height }
     static var codexTitleY: CGFloat { flip(topPadding, titleHeight) }
     static var dividerY: CGFloat { flip(dividerTop, 1) }
     static var claudeTitleY: CGFloat { flip(claudeTitleTop, titleHeight) }
-    static var colHeaderY: CGFloat { flip(colHeaderTop, colHeaderHeight) }
-    // Index 0 is the Codex 5-hour row, 1 the Codex weekly row, 2... the Claude rows. With a
-    // single Codex row the weekly row takes the first slot (the hidden 5-hour row shares it).
+    static var geminiDividerY: CGFloat { flip(geminiDividerTop, 1) }
+    static var geminiTitleY: CGFloat { flip(geminiTitleTop, titleHeight) }
+    // Index 0 is the Codex 5-hour row, 1 the Codex weekly row, 2...4 the Claude rows, 5 and 6
+    // the Gemini 5-hour and weekly rows. With a single Codex row the weekly row takes the first slot (the hidden
+    // 5-hour row shares it).
     static func rowY(_ index: Int) -> CGFloat {
         let top = index < 2
             ? codexRowsTop + CGFloat(codexRowCount == 2 ? index : 0) * rowPitch
-            : claudeRowsTop + CGFloat(index - 2) * rowPitch
+            : (index >= 5 ? geminiRowsTop + CGFloat(index - 5) * rowPitch : claudeRowsTop + CGFloat(index - 2) * rowPitch)
         return flip(top, rowHeight)
+    }
+}
+
+// The panel's base text size is the menu bar's font size (13pt on a default Mac), read at
+// run time rather than hard-coded. Read once at launch; a change applies on restart.
+private enum TypeScale {
+    static let base: CGFloat = max(NSFont.menuBarFont(ofSize: 0).pointSize, 10)
+    static let scale: CGFloat = base / 10.5
+}
+
+// Type scale, kept in one place so --check-layout measures exactly what is drawn.
+// Row labels, times, status and the "—" use the menu bar size; service names and
+// percentages one point larger, to keep the hierarchy.
+private enum Fonts {
+    static let title = NSFont.systemFont(ofSize: TypeScale.base + 1, weight: .semibold)
+    static let meta = NSFont.monospacedDigitSystemFont(ofSize: TypeScale.base, weight: .regular)
+    static let rowLabel = NSFont.systemFont(ofSize: TypeScale.base, weight: .medium)
+    static let reset = NSFont.monospacedDigitSystemFont(ofSize: TypeScale.base, weight: .regular)
+    // SF Pro Rounded with equal-width digits, so "8%" and "100%" share one right edge.
+    static let percent: NSFont = {
+        let size = TypeScale.base + 1
+        let base = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
+        guard let rounded = base.fontDescriptor.withDesign(.rounded),
+              let font = NSFont(descriptor: rounded, size: size) else { return base }
+        return font
+    }()
+}
+
+// Unknown values: a dim dash and no bar, instead of "--%" filling the row.
+private enum Placeholder {
+    static let percent = "—"
+    static let reset = ""
+}
+
+// Quiet text tones. Light glass keeps the system tertiary grey; on the see-through dark
+// glass that grey washes out, so dark mode uses brighter fixed whites instead.
+private enum Palette {
+    private static func dark(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+    // Data time, reset hints, "Updated hh:mm".
+    static let faint = NSColor(name: nil) { dark($0) ? NSColor.white.withAlphaComponent(0.72) : .tertiaryLabelColor }
+    // Row labels that have data: brighter than the time text so the hierarchy holds.
+    static let rowLabel = NSColor(name: nil) { dark($0) ? NSColor.white.withAlphaComponent(0.85) : .secondaryLabelColor }
+    // Unknown rows: label and the "—".
+    static let dim = NSColor(name: nil) { dark($0) ? NSColor.white.withAlphaComponent(0.5) : .tertiaryLabelColor }
+}
+
+fileprivate func makeLabel(_ font: NSFont, color: NSColor) -> NSTextField {
+    let label = NSTextField(labelWithString: "")
+    label.font = font
+    label.textColor = color
+    label.backgroundColor = .clear
+    label.isBordered = false
+    label.lineBreakMode = .byTruncatingTail
+    // The see-through background can let light wallpaper wash out grey text on dark glass:
+    // a very faint shadow keeps it legible there, and resolves to nothing in light mode.
+    let shadow = NSShadow()
+    shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+    shadow.shadowBlurRadius = 1.5
+    shadow.shadowColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor.black.withAlphaComponent(0.45) : .clear
+    }
+    label.shadow = shadow
+    return label
+}
+
+private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+// Thin capsule showing the REMAINING share, in one neutral tone (no status colours):
+// near-opaque white on a faint white track on dark glass; on light glass white would
+// vanish, so the fill becomes a strong label tone instead. Drawn in draw(_:) so it resolves against
+// the current light/dark appearance on every redraw.
+final class CapsuleBar: NSView {
+    var fraction: Double? { didSet { if fraction != oldValue { needsDisplay = true } } }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let fraction else { return }
+        let height = Metrics.barHeight
+        let track = NSRect(x: 0, y: (bounds.height - height) / 2, width: bounds.width, height: height)
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        (dark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.12)).setFill()
+        NSBezierPath(roundedRect: track, xRadius: height / 2, yRadius: height / 2).fill()
+        let clamped = min(max(fraction, 0), 1)
+        guard clamped > 0 else { return }
+        // Never thinner than a dot, so 1% is still visible as "almost empty".
+        let width = max(track.width * CGFloat(clamped), height)
+        (dark ? NSColor.white.withAlphaComponent(0.92) : NSColor.labelColor.withAlphaComponent(0.78)).setFill()
+        NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: width, height: height),
+                     xRadius: height / 2, yRadius: height / 2).fill()
+    }
+}
+
+// One quota row: label | capsule bar | reset hint | percent.
+final class QuotaRow {
+    let label = makeLabel(Fonts.rowLabel, color: Palette.rowLabel)
+    let bar = CapsuleBar()
+    let reset = makeLabel(Fonts.reset, color: Palette.faint)
+    let percent = makeLabel(Fonts.percent, color: .labelColor)
+
+    var views: [NSView] { [label, bar, reset, percent] }
+
+    init() {
+        reset.alignment = .right
+        percent.alignment = .right
+        percent.stringValue = Placeholder.percent
+        reset.stringValue = Placeholder.reset
+    }
+
+    func add(to parent: NSView, y: CGFloat) {
+        for view in views { parent.addSubview(view) }
+        place(y: y)
+    }
+
+    func place(y: CGFloat) {
+        label.frame = NSRect(x: Metrics.labelX, y: y, width: Metrics.labelWidth, height: Metrics.rowHeight)
+        bar.frame = NSRect(x: Metrics.barX, y: y, width: Metrics.barWidth, height: Metrics.rowHeight)
+        reset.frame = NSRect(x: Metrics.resetX, y: y, width: Metrics.resetWidth, height: Metrics.rowHeight)
+        percent.frame = NSRect(x: Metrics.percentX, y: y, width: Metrics.percentWidth, height: Metrics.rowHeight)
+    }
+
+    func setHidden(_ hidden: Bool) {
+        for view in views { view.isHidden = hidden }
+    }
+
+    // nil remaining = unknown: dim label, dash, no bar, no reset hint.
+    func render(remaining: Double?, resetText: String) {
+        let percentText = remaining.map { String(format: "%.0f%%", $0) } ?? Placeholder.percent
+        let changed = percent.stringValue != percentText
+        percent.stringValue = percentText
+        reset.stringValue = remaining == nil ? Placeholder.reset : resetText
+        bar.fraction = remaining.map { $0 / 100 }
+        label.textColor = remaining == nil ? Palette.dim : Palette.rowLabel
+        percent.textColor = remaining == nil ? Palette.dim : .labelColor
+        // A short fade only when a number actually changes; nothing when motion is reduced.
+        if changed, remaining != nil, !reduceMotion, percent.window?.isVisible == true {
+            percent.alphaValue = 0.35
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                percent.animator().alphaValue = 1
+            }
+        }
     }
 }
 
@@ -1706,7 +2250,7 @@ final class InstantButton: NSButton {
 
 // The widget must not intercept clicks meant for the desktop or the windows above it, so
 // every point misses except the refresh control.
-final class ClickThroughView: NSVisualEffectView {
+final class ClickThroughView: NSView {
     weak var clickableView: NSView?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -1911,7 +2455,11 @@ private enum SkillInstaller {
 final class UsageWidget: NSObject, NSApplicationDelegate {
     private var panel: NSPanel!
     private var visual: ClickThroughView!
-    private let divider = NSView()
+    // Frosted background as its own bottom layer, so its opacity can drop (more see-through)
+    // without fading the text and bars drawn above it.
+    private let glass = NSVisualEffectView()
+    static let glassOpacity: CGFloat = 0.7
+    private let divider = NSBox()
     private var timer: Timer?
     private var isRefreshing = false
     private var pendingManualRefresh = false
@@ -1924,31 +2472,47 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     // set, re-rendering (a language switch) must not bring back numbers from lastSummary.
     private var lastRefreshFailed = false
 
-    private let titleLabel = UsageWidget.label(size: 12, weight: .semibold, color: .white.withAlphaComponent(0.70))
-    private let updatedLabel = UsageWidget.label(size: 10.5, weight: .regular, color: .white.withAlphaComponent(0.44))
-    private let codexFiveLabel = UsageWidget.label(size: 19, weight: .bold)
-    private let codexFivePercent = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.74), monoDigits: true)
-    private let codexFiveReset = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.52), monoDigits: true)
-    private let codexWeekLabel = UsageWidget.label(size: 19, weight: .bold)
-    private let codexWeekPercent = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.74), monoDigits: true)
-    private let codexWeekReset = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.52), monoDigits: true)
-    private let claudeTitle = UsageWidget.label(size: 12, weight: .semibold, color: .white.withAlphaComponent(0.70))
-    private let claudeFiveLabel = UsageWidget.label(size: 19, weight: .bold)
-    private let claudeFivePercent = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.74), monoDigits: true)
-    private let claudeFiveReset = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.52), monoDigits: true)
-    private let claudeWeekLabel = UsageWidget.label(size: 19, weight: .bold)
-    private let claudeWeekPercent = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.74), monoDigits: true)
-    private let claudeWeekReset = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.52), monoDigits: true)
-    // Same size and weight as the other rows: this row is one more quota window, not a
-    // footnote, so it shares the type scale instead of being visually demoted.
-    private let claudeScopedLabel = UsageWidget.label(size: 19, weight: .bold)
-    private let claudeScopedPercent = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.74), monoDigits: true)
-    private let claudeScopedReset = UsageWidget.label(size: 19, weight: .semibold, color: .white.withAlphaComponent(0.52), monoDigits: true)
+    // Codex heading: name plus an optional inline suffix (stale / recorded time).
+    private let titleLabel = makeLabel(Fonts.title, color: .labelColor)
+    // Panel-wide status ("Updated 14:47" / "Updating…" / "Update failed"), beside the icon.
+    private let updatedLabel = makeLabel(Fonts.meta, color: Palette.faint)
+    private let claudeTitle = makeLabel(Fonts.title, color: .labelColor)
+    private let claudeMeta = makeLabel(Fonts.meta, color: Palette.faint)
+    private let geminiDivider = NSBox()
+    private let geminiTitle = makeLabel(Fonts.title, color: .labelColor)
+    private let geminiMeta = makeLabel(Fonts.meta, color: Palette.faint)
+    private let codexFive = QuotaRow()
+    private let codexWeek = QuotaRow()
+    private let claudeFive = QuotaRow()
+    private let claudeWeek = QuotaRow()
+    // Same type scale as the other rows: this row is one more quota window, not a footnote.
+    private let claudeScoped = QuotaRow()
+    private let geminiFive = QuotaRow()
+    private let geminiWeek = QuotaRow()
     private let refreshButton = InstantButton()
-    // Without these the numeric columns are unlabelled: a bare "94%" could as easily read
-    // as used-so-far, and the date column as when the window started.
-    private let percentHeader = UsageWidget.label(size: 10.5, weight: .regular, color: .white.withAlphaComponent(0.40))
-    private let resetHeader = UsageWidget.label(size: 10.5, weight: .regular, color: .white.withAlphaComponent(0.40))
+
+    // Field accessors kept under their long-standing names; the row-toggle check reads them.
+    private var codexFiveLabel: NSTextField { codexFive.label }
+    private var codexFivePercent: NSTextField { codexFive.percent }
+    private var codexFiveReset: NSTextField { codexFive.reset }
+    private var codexWeekPercent: NSTextField { codexWeek.percent }
+    private var codexWeekReset: NSTextField { codexWeek.reset }
+    private var claudeFivePercent: NSTextField { claudeFive.percent }
+    private var claudeFiveReset: NSTextField { claudeFive.reset }
+    private var claudeWeekPercent: NSTextField { claudeWeek.percent }
+    private var claudeWeekReset: NSTextField { claudeWeek.reset }
+    private var claudeScopedLabel: NSTextField { claudeScoped.label }
+    private var claudeScopedPercent: NSTextField { claudeScoped.percent }
+    private var claudeScopedReset: NSTextField { claudeScoped.reset }
+    private var geminiFiveLabel: NSTextField { geminiFive.label }
+    private var geminiFivePercent: NSTextField { geminiFive.percent }
+    private var geminiFiveReset: NSTextField { geminiFive.reset }
+    private var geminiWeekLabel: NSTextField { geminiWeek.label }
+    private var geminiWeekPercent: NSTextField { geminiWeek.percent }
+    private var geminiWeekReset: NSTextField { geminiWeek.reset }
+
+    // Grid order: index i of this array sits at Metrics.rowY(i).
+    private var rows: [QuotaRow] { [codexFive, codexWeek, claudeFive, claudeWeek, claudeScoped, geminiFive, geminiWeek] }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -1968,9 +2532,21 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh(forceClaude: true) }
     }
 
+    // Stretchable rounded mask: it clips the glass to the corner radius AND gives the
+    // window server the shape for the soft drop shadow.
+    private static func roundedMask(radius: CGFloat) -> NSImage {
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
+
     private func buildPanel(show: Bool = true) {
-        // One vertical rhythm for the whole panel: every quota row is Metrics.rowPitch
-        // apart and Metrics.rowHeight tall, so the gaps read as identical.
         let frame = NSRect(x: 18, y: 18, width: Metrics.width, height: Metrics.height)
         panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         // Above the Finder's desktop-icon window, not just the desktop: that window spans
@@ -1981,20 +2557,24 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        // No shadow and no rim: the panel is a borderless, see-through pane.
         panel.hasShadow = false
         // Mouse events must reach the refresh button, so the panel cannot ignore them
         // wholesale. ClickThroughView below re-establishes click-through everywhere
         // except the button, keeping the widget out of the way of real windows.
         panel.ignoresMouseEvents = false
 
+        // Translucent glass: behind-window blur of the desktop at reduced opacity, rounded,
+        // no outline. Semantic text colours on top keep light and dark appearances legible.
         visual = ClickThroughView(frame: NSRect(x: 0, y: 0, width: frame.width, height: frame.height))
-        visual.material = .hudWindow
-        visual.blendingMode = .behindWindow
-        visual.state = .active
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = 10
-        visual.layer?.masksToBounds = true
-        visual.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.34).cgColor
+        glass.frame = visual.bounds
+        glass.autoresizingMask = [.width, .height]
+        glass.material = .popover
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.maskImage = UsageWidget.roundedMask(radius: Metrics.cornerRadius)
+        glass.alphaValue = UsageWidget.glassOpacity
+        visual.addSubview(glass)
 
         titleLabel.frame = NSRect(x: Metrics.padding, y: Metrics.codexTitleY, width: Metrics.titleWidth, height: Metrics.titleHeight)
         visual.addSubview(titleLabel)
@@ -2002,7 +2582,8 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         refreshButton.isBordered = false
         refreshButton.bezelStyle = .inline
         refreshButton.imagePosition = .imageOnly
-        refreshButton.contentTintColor = .white.withAlphaComponent(0.55)
+        refreshButton.imageScaling = .scaleProportionallyDown
+        refreshButton.contentTintColor = .secondaryLabelColor
         refreshButton.target = self
         refreshButton.action = #selector(refreshTapped)
         visual.addSubview(refreshButton)
@@ -2012,32 +2593,36 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         updatedLabel.alignment = .right
         visual.addSubview(updatedLabel)
 
-        // Captions for the two numeric columns, right-aligned to the same edges as the
-        // values below them.
-        percentHeader.alignment = .right
-        percentHeader.frame = NSRect(x: Metrics.percentX, y: Metrics.colHeaderY, width: Metrics.percentWidth, height: Metrics.colHeaderHeight)
-        visual.addSubview(percentHeader)
-        resetHeader.alignment = .right
-        resetHeader.frame = NSRect(x: Metrics.resetX, y: Metrics.colHeaderY, width: Metrics.resetWidth, height: Metrics.colHeaderHeight)
-        visual.addSubview(resetHeader)
-
-        addRow(to: visual, y: Metrics.rowY(0), label: codexFiveLabel, percent: codexFivePercent, reset: codexFiveReset)
-        addRow(to: visual, y: Metrics.rowY(1), label: codexWeekLabel, percent: codexWeekPercent, reset: codexWeekReset)
+        codexFive.add(to: visual, y: Metrics.rowY(0))
+        codexWeek.add(to: visual, y: Metrics.rowY(1))
+        for box in [divider, geminiDivider] {
+            box.boxType = .separator
+            visual.addSubview(box)
+        }
         divider.frame = NSRect(x: Metrics.padding, y: Metrics.dividerY, width: Metrics.width - Metrics.padding * 2, height: 1)
-        divider.wantsLayer = true
-        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.045).cgColor
-        visual.addSubview(divider)
 
-        claudeTitle.frame = NSRect(x: Metrics.padding, y: Metrics.claudeTitleY, width: Metrics.claudeTitleWidth, height: Metrics.titleHeight)
+        claudeTitle.frame = NSRect(x: Metrics.padding, y: Metrics.claudeTitleY, width: Metrics.nameWidth, height: Metrics.titleHeight)
         visual.addSubview(claudeTitle)
-        addRow(to: visual, y: Metrics.rowY(2), label: claudeFiveLabel, percent: claudeFivePercent, reset: claudeFiveReset)
-        addRow(to: visual, y: Metrics.rowY(3), label: claudeWeekLabel, percent: claudeWeekPercent, reset: claudeWeekReset)
-        addRow(to: visual, y: Metrics.rowY(4), label: claudeScopedLabel, percent: claudeScopedPercent, reset: claudeScopedReset)
+        claudeMeta.alignment = .right
+        claudeMeta.frame = NSRect(x: Metrics.width - Metrics.padding - Metrics.metaWidth, y: Metrics.claudeTitleY, width: Metrics.metaWidth, height: Metrics.titleHeight)
+        visual.addSubview(claudeMeta)
+        claudeFive.add(to: visual, y: Metrics.rowY(2))
+        claudeWeek.add(to: visual, y: Metrics.rowY(3))
+        claudeScoped.add(to: visual, y: Metrics.rowY(4))
+
+        geminiDivider.frame = NSRect(x: Metrics.padding, y: Metrics.geminiDividerY, width: Metrics.width - Metrics.padding * 2, height: 1)
+        geminiTitle.frame = NSRect(x: Metrics.padding, y: Metrics.geminiTitleY, width: Metrics.nameWidth, height: Metrics.titleHeight)
+        visual.addSubview(geminiTitle)
+        geminiMeta.alignment = .right
+        geminiMeta.frame = NSRect(x: Metrics.width - Metrics.padding - Metrics.metaWidth, y: Metrics.geminiTitleY, width: Metrics.metaWidth, height: Metrics.titleHeight)
+        visual.addSubview(geminiMeta)
+        geminiFive.add(to: visual, y: Metrics.rowY(5))
+        geminiWeek.add(to: visual, y: Metrics.rowY(6))
+        for view in geminiViews { view.isHidden = !Metrics.geminiVisible }
 
 
         claudeScopedLabel.stringValue = "Sonnet"
-        for label in [codexFivePercent, codexWeekPercent, claudeFivePercent, claudeWeekPercent, claudeScopedPercent] { label.stringValue = "--%" }
-        for label in [codexFiveReset, codexWeekReset, claudeFiveReset, claudeWeekReset, claudeScopedReset] { label.stringValue = "--" }
+        for row in rows { row.render(remaining: nil, resetText: Placeholder.reset) }
         applyLanguage()
 
         panel.contentView = visual
@@ -2051,15 +2636,17 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     // language change — so a switch cannot leave half the panel in the previous language.
     private func applyLanguage() {
         let strings = Strings.current
-        refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: strings.refreshTooltip)
+        refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: strings.refreshTooltip)?
+            .withSymbolConfiguration(.init(pointSize: Metrics.pt(10), weight: .semibold))
         refreshButton.toolTip = strings.refreshTooltip
-        percentHeader.stringValue = strings.remainingHeader
-        resetHeader.stringValue = strings.resetHeader
         claudeTitle.stringValue = strings.claudeTitle
-        codexFiveLabel.stringValue = strings.fiveHour
-        codexWeekLabel.stringValue = strings.oneWeek
-        claudeFiveLabel.stringValue = strings.fiveHour
-        claudeWeekLabel.stringValue = strings.oneWeek
+        geminiTitle.stringValue = strings.geminiTitle
+        codexFive.label.stringValue = strings.fiveHour
+        codexWeek.label.stringValue = strings.oneWeek
+        claudeFive.label.stringValue = strings.fiveHour
+        claudeWeek.label.stringValue = strings.oneWeek
+        geminiFive.label.stringValue = strings.fiveHour
+        geminiWeek.label.stringValue = strings.oneWeek
         // The Codex title carries a data-age suffix and the status line a timestamp, so both
         // are re-rendered from the last summary rather than reset to their initial text —
         // switching language must not look like the numbers went stale.
@@ -2072,30 +2659,47 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
             updateUI(lastSummary, allowHidingCodexFiveHour: Metrics.codexRowCount == 1)
             if isRefreshing { setStatus(strings.updating) }
         } else {
-            titleLabel.stringValue = strings.codexTitle
+            setCodexTitle(suffix: nil)
             setStatus(strings.updating)
         }
     }
 
-    private func addRow(to parent: NSView, y: CGFloat, label: NSTextField, percent: NSTextField, reset: NSTextField) {
-        label.frame = NSRect(x: Metrics.padding, y: y, width: Metrics.labelWidth, height: Metrics.rowHeight)
-        percent.alignment = .right
-        percent.frame = NSRect(x: Metrics.percentX, y: y, width: Metrics.percentWidth, height: Metrics.rowHeight)
-        reset.alignment = .right
-        reset.frame = NSRect(x: Metrics.resetX, y: y, width: Metrics.resetWidth, height: Metrics.rowHeight)
-        parent.addSubview(label)
-        parent.addSubview(percent)
-        parent.addSubview(reset)
+    // "Codex" in the heading style, plus an optional quieter inline suffix.
+    private func setCodexTitle(suffix: String?) {
+        let text = NSMutableAttributedString(string: Strings.current.codexTitle,
+                                             attributes: [.font: Fonts.title, .foregroundColor: NSColor.labelColor])
+        if let suffix, !suffix.isEmpty {
+            text.append(NSAttributedString(string: "  " + suffix,
+                                           attributes: [.font: Fonts.meta, .foregroundColor: NSColor.secondaryLabelColor]))
+        }
+        titleLabel.attributedStringValue = text
     }
 
     // Shows or removes the Codex 5-hour row. Every y in the grid is measured from the panel's
     // bottom edge, so a height change re-places every element; the panel's top edge stays
     // where it was so the widget shrinks upward-anchored instead of jumping.
     private func setCodexFiveHourVisible(_ visible: Bool) {
-        let rows = visible ? 2 : 1
-        for field in [codexFiveLabel, codexFivePercent, codexFiveReset] { field.isHidden = !visible }
-        guard rows != Metrics.codexRowCount else { return }
-        Metrics.codexRowCount = rows
+        let count = visible ? 2 : 1
+        codexFive.setHidden(!visible)
+        guard count != Metrics.codexRowCount else { return }
+        Metrics.codexRowCount = count
+        relayoutPanel()
+    }
+
+    // 顯示或移除 Gemini 區塊（本機有沒有 agy 決定），面板高度跟著變、左上角錨點不動。
+    private var geminiViews: [NSView] {
+        [geminiDivider, geminiTitle, geminiMeta] + geminiFive.views + geminiWeek.views
+    }
+
+    private func setGeminiVisible(_ visible: Bool) {
+        for view in geminiViews { view.isHidden = !visible }
+        guard visible != Metrics.geminiVisible else { return }
+        Metrics.geminiVisible = visible
+        relayoutPanel()
+    }
+
+    // Re-places every element after the panel height changed (Codex 5-hour row or Gemini block).
+    private func relayoutPanel() {
         let top = panel.frame.maxY
         panel.setFrame(NSRect(x: panel.frame.minX, y: top - Metrics.height, width: Metrics.width, height: Metrics.height), display: false)
         // Re-anchor to the corner after every height change; keeping only the old top
@@ -2103,20 +2707,13 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         positionTopLeft()
         visual.frame = NSRect(x: 0, y: 0, width: Metrics.width, height: Metrics.height)
         titleLabel.frame.origin.y = Metrics.codexTitleY
-        percentHeader.frame.origin.y = Metrics.colHeaderY
-        resetHeader.frame.origin.y = Metrics.colHeaderY
-        let rowFields: [[NSTextField]] = [
-            [codexFiveLabel, codexFivePercent, codexFiveReset],
-            [codexWeekLabel, codexWeekPercent, codexWeekReset],
-            [claudeFiveLabel, claudeFivePercent, claudeFiveReset],
-            [claudeWeekLabel, claudeWeekPercent, claudeWeekReset],
-            [claudeScopedLabel, claudeScopedPercent, claudeScopedReset],
-        ]
-        for (index, fields) in rowFields.enumerated() {
-            for field in fields { field.frame.origin.y = Metrics.rowY(index) }
-        }
+        for (index, row) in rows.enumerated() { row.place(y: Metrics.rowY(index)) }
         divider.frame.origin.y = Metrics.dividerY
         claudeTitle.frame.origin.y = Metrics.claudeTitleY
+        claudeMeta.frame.origin.y = Metrics.claudeTitleY
+        geminiDivider.frame.origin.y = Metrics.geminiDividerY
+        geminiTitle.frame.origin.y = Metrics.geminiTitleY
+        geminiMeta.frame.origin.y = Metrics.geminiTitleY
         layOutStatusRow()
         visual.needsDisplay = true
     }
@@ -2125,8 +2722,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     // must only ever mean fresh data said "this plan has no 5-hour window".
     private func showCodexFiveHourUnknown() {
         setCodexFiveHourVisible(true)
-        codexFivePercent.stringValue = "--%"
-        codexFiveReset.stringValue = "--"
+        codexFive.render(remaining: nil, resetText: Placeholder.reset)
     }
 
     // Loading keeps whatever the row showed last: restoring it here made the panel jump
@@ -2146,10 +2742,14 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     private func renderAllUnknown() {
         let strings = Strings.current
         showCodexFiveHourUnknown()
-        for label in [codexWeekPercent, claudeFivePercent, claudeWeekPercent, claudeScopedPercent] { label.stringValue = "--%" }
-        for label in [codexWeekReset, claudeFiveReset, claudeWeekReset, claudeScopedReset] { label.stringValue = "--" }
-        titleLabel.stringValue = strings.codexTitle + strings.staleData
-        claudeTitle.stringValue = strings.claudeTitle + strings.staleData
+        for row in [codexWeek, claudeFive, claudeWeek, claudeScoped, geminiFive, geminiWeek] {
+            row.render(remaining: nil, resetText: Placeholder.reset)
+        }
+        setCodexTitle(suffix: strings.staleData)
+        claudeMeta.stringValue = strings.staleData
+        geminiMeta.stringValue = strings.staleData
+        claudeMeta.textColor = .secondaryLabelColor
+        geminiMeta.textColor = .secondaryLabelColor
         setStatus(strings.updateFailed)
     }
 
@@ -2176,10 +2776,10 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
             let others = [codexWeekPercent, claudeFivePercent, claudeWeekPercent, claudeScopedPercent,
                           codexWeekReset, claudeFiveReset, claudeWeekReset, claudeScopedReset]
             let ok = Metrics.codexRowCount == rows
-                && (!allUnknown || others.allSatisfy { $0.stringValue == "--%" || $0.stringValue == "--" })
+                && (!allUnknown || others.allSatisfy { $0.stringValue == Placeholder.percent || $0.stringValue == Placeholder.reset })
                 && (claudeFive == nil || claudeFivePercent.stringValue == claudeFive)
                 && (fiveLabel == nil || codexFiveLabel.stringValue == fiveLabel) && hidden == (rows == 1)
-                && codexFivePercent.isHidden == hidden && codexFiveReset.isHidden == hidden
+                && codexFivePercent.isHidden == hidden && codexFiveReset.isHidden == hidden && codexFive.bar.isHidden == hidden
                 && panel.frame.height == Metrics.height
                 && anchored()
                 && (percent == nil || codexFivePercent.stringValue == percent)
@@ -2207,30 +2807,76 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         let staleNoWindow = summary(#"{"source":"live","available":true,"fetchedAt":"\#(old)","fiveHour":null,"week":{"usedPercent":10}}"#, at: old)
         let unavailable = summary(#"{"source":"live","available":false,"fetchedAt":"\#(now)","fiveHour":null}"#, at: now)
         let topBefore = panel.frame.maxY
-        expect("initial (loading)", rows: 2, percent: "--%", reset: "--")
+        expect("initial (loading)", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset)
         refreshSucceeded(noWindow); expect("fresh data, fiveHour explicitly null", rows: 1)
         if panel.frame.maxY != topBefore { problems.append("top edge moved when hiding") }
         beginLoadingUI(); expect("refresh started keeps four rows", rows: 1)
         applyLanguage(); expect("language switch while loading", rows: 1)
         refreshSucceeded(noWindow); expect("fresh no-window again", rows: 1)
         applyLanguage(); expect("language switch while hidden", rows: 1)
-        refreshFailedUI(); expect("child failed / timed out / bad output", rows: 2, percent: "--%", reset: "--")
-        applyLanguage(); expect("language switch after failure", rows: 2, percent: "--%", reset: "--")
+        refreshFailedUI(); expect("child failed / timed out / bad output", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset)
+        applyLanguage(); expect("language switch after failure", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset)
         refreshSucceeded(missingKey); expect("fiveHour key missing (unknown)", rows: 2, percent: "60%")
-        refreshSucceeded(staleNoWindow); expect("stale data with null fiveHour", rows: 2, percent: "--%", reset: "--")
-        refreshSucceeded(unavailable); expect("official unavailable", rows: 2, percent: "--%", reset: "--")
+        refreshSucceeded(staleNoWindow); expect("stale data with null fiveHour", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset)
+        refreshSucceeded(unavailable); expect("official unavailable", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset)
         refreshSucceeded(noWindow); expect("fresh no-window before recovery", rows: 1)
         refreshSucceeded(withWindow); expect("plan has 5-hour window again", rows: 2, percent: "60%")
         // Numbers on screen -> failed read -> switch through both languages: still unknown.
-        refreshFailedUI(); expect("numbers then failed read", rows: 2, percent: "--%", reset: "--", allUnknown: true)
+        refreshFailedUI(); expect("numbers then failed read", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset, allUnknown: true)
+        if rows.contains(where: { $0.bar.fraction != nil }) { problems.append("unknown row still draws a bar") }
         Strings.checkOverride = .zhHant; applyLanguage()
-        expect("failed, switched to zh-Hant", rows: 2, percent: "--%", reset: "--", allUnknown: true, fiveLabel: Strings.about(.zhHant).fiveHour)
+        expect("failed, switched to zh-Hant", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset, allUnknown: true, fiveLabel: Strings.about(.zhHant).fiveHour)
         Strings.checkOverride = .english; applyLanguage()
-        expect("failed, switched to English", rows: 2, percent: "--%", reset: "--", allUnknown: true, fiveLabel: Strings.about(.english).fiveHour)
+        expect("failed, switched to English", rows: 2, percent: Placeholder.percent, reset: Placeholder.reset, allUnknown: true, fiveLabel: Strings.about(.english).fiveHour)
         refreshSucceeded(withWindow); expect("next successful read clears failure", rows: 2, percent: "60%", claudeFive: "70%")
+        // The capsule shows the remaining share: 60% left fills 0.6 of the track.
+        if codexFive.bar.fraction != 0.6 || claudeFive.bar.fraction != 0.7 { problems.append("bar fraction does not match remaining") }
         Strings.checkOverride = .zhHant; applyLanguage()
         expect("success, switched language keeps numbers", rows: 2, percent: "60%", claudeFive: "70%", fiveLabel: Strings.about(.zhHant).fiveHour)
         Strings.checkOverride = nil
+        // Gemini 區塊：有 agy 才出現；過期、重設已過、讀取失敗都顯示未知；沒有 gemini 鍵就收起。
+        func geminiSummary(_ gemini: String) -> UsageSummary {
+            let json = """
+            {"generatedAt":"\(now)","claude":{"official":\(claudeFresh)},
+             "codex":{"rateLimits":{"primary":{"used_percent":40,"resets_at":2000000000},"secondary":{"used_percent":10,"resets_at":2000000000}},
+                      "official":{"source":"live","available":true,"fetchedAt":"\(now)","fiveHour":{"usedPercent":40},"week":{"usedPercent":10}}},
+             "gemini":\(gemini)}
+            """
+            return try! JSONDecoder().decode(UsageSummary.self, from: Data(json.utf8))
+        }
+        func expectGemini(_ step: String, shown: Bool, percent: String? = nil, reset: String? = nil, week: String? = nil) {
+            let ok = Metrics.geminiVisible == shown && geminiTitle.isHidden == !shown && geminiFiveLabel.isHidden == !shown
+                && geminiFivePercent.isHidden == !shown && geminiDivider.isHidden == !shown && geminiMeta.isHidden == !shown
+                && geminiFive.bar.isHidden == !shown
+                && panel.frame.height == Metrics.height && anchored()
+                && geminiFiveLabel.frame.origin.y == Metrics.rowY(5) && geminiWeekLabel.frame.origin.y == Metrics.rowY(6)
+                && claudeScopedLabel.frame.origin.y == Metrics.rowY(4) && geminiWeekLabel.isHidden == !shown
+                && (percent == nil || geminiFivePercent.stringValue == percent)
+                && (reset == nil || geminiFiveReset.stringValue == reset)
+                && (week == nil || geminiWeekPercent.stringValue == week)
+            print(String(format: "%-40s gemini=%@ 5h=%@ %@ week=%@ %@ height=%.0f  %@",
+                         (step as NSString).utf8String!, shown ? "shown" : "hidden",
+                         geminiFivePercent.stringValue, geminiFiveReset.stringValue,
+                         geminiWeekPercent.stringValue, geminiWeekReset.stringValue, panel.frame.height, ok ? "ok" : "PROBLEM"))
+            if !ok { problems.append(step) }
+        }
+        let fortyMinutesAgo = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-2400))
+        let heightWithoutGemini = panel.frame.height
+        refreshSucceeded(geminiSummary(#"{"installed":true,"available":true,"observedAt":"\#(now)","fiveHour":{"remainingPercent":96,"resetsAt":2000000000},"week":{"remainingPercent":98,"resetsAt":2000000000}}"#))
+        expectGemini("gemini fresh", shown: true, percent: "96%", week: "98%")
+        if panel.frame.maxY != topBefore { problems.append("top edge moved when showing Gemini") }
+        if panel.frame.height <= heightWithoutGemini { problems.append("panel did not grow for Gemini") }
+        refreshSucceeded(geminiSummary(#"{"installed":true,"available":true,"observedAt":"\#(fortyMinutesAgo)","fiveHour":{"remainingPercent":96,"resetsAt":2000000000}}"#))
+        expectGemini("gemini older than 30 minutes", shown: true, percent: Placeholder.percent, reset: Placeholder.reset, week: Placeholder.percent)
+        refreshSucceeded(geminiSummary(#"{"installed":true,"available":true,"observedAt":"\#(now)","fiveHour":{"remainingPercent":96,"resetsAt":1000000000},"week":{"remainingPercent":98,"resetsAt":2000000000}}"#))
+        expectGemini("gemini 5h reset passed, week still valid", shown: true, percent: Placeholder.percent, reset: Placeholder.reset, week: "98%")
+        refreshSucceeded(geminiSummary(#"{"installed":true,"available":false,"refresh":"started","fiveHour":{"remainingPercent":null,"resetsAt":null}}"#))
+        expectGemini("gemini querying, no data yet", shown: true, percent: Placeholder.percent, reset: Placeholder.reset)
+        if geminiMeta.stringValue != Strings.current.geminiQuerying { problems.append("gemini querying title") }
+        refreshFailedUI(); expectGemini("gemini after failed read", shown: true, percent: Placeholder.percent, reset: Placeholder.reset, week: Placeholder.percent)
+        refreshSucceeded(geminiSummary(#"{"installed":false}"#)); expectGemini("agy not installed", shown: false)
+        refreshSucceeded(withWindow); expectGemini("older script without gemini key", shown: false)
+        if panel.frame.height != heightWithoutGemini { problems.append("panel height not restored after hiding Gemini") }
         if panel.frame.maxY != topBefore { problems.append("top edge moved after restoring") }
         return problems
     }
@@ -2358,12 +3004,11 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         layOutStatusRow()
     }
 
-    // The timestamp is right-aligned to the panel edge and its width changes with the text
-    // ("Updating" vs "Last 23:45"), so the icon is placed from the measured text width rather
-    // than a fixed x — that keeps it tucked against the timestamp instead of drifting.
+    // The refresh icon sits at the right edge of the Codex heading; the status text is
+    // right-aligned against it, measured so the pair stays tight whatever the text says.
     private func layOutStatusRow() {
-        let iconSize: CGFloat = 13
-        let gap: CGFloat = 1
+        let iconSize = Metrics.iconSize
+        let gap: CGFloat = 3
         let rightEdge = Metrics.width - Metrics.padding
         // sizeToFit, not attributedStringValue.size(): the latter omits the text field's own
         // insets, so the box came out narrower than the glyphs and clipped the timestamp.
@@ -2371,16 +3016,10 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         let fitted = updatedLabel.frame.size
         let textWidth = min(ceil(fitted.width) + 2, Metrics.statusMaxWidth)
         let textHeight = ceil(fitted.height)
-        // Both boxes are centred on one shared centre line, so the icon and the timestamp
-        // sit on the same baseline regardless of their differing heights.
+        // Both boxes are centred on one shared centre line with the Codex heading.
         let centerY = Metrics.codexTitleY + Metrics.titleHeight / 2
-        updatedLabel.frame = NSRect(x: rightEdge - textWidth, y: centerY - textHeight / 2, width: textWidth, height: textHeight)
-        refreshButton.frame = NSRect(
-            x: rightEdge - textWidth - gap - iconSize,
-            y: centerY - iconSize / 2,
-            width: iconSize,
-            height: iconSize
-        )
+        refreshButton.frame = NSRect(x: rightEdge - iconSize, y: centerY - iconSize / 2, width: iconSize, height: iconSize)
+        updatedLabel.frame = NSRect(x: refreshButton.frame.minX - gap - textWidth, y: centerY - textHeight / 2, width: textWidth, height: textHeight)
     }
 
     private func refresh(forceClaude: Bool = false, manual: Bool = false) {
@@ -2496,27 +3135,22 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         let claudeWeekRemaining = claudeFresh ? remainingPercent(fromUsed: claude?.weekAll?.usedPercent) : nil
         let claudeScopedRemaining = claudeFresh ? remainingPercent(fromUsed: claude?.weekScoped?.usedPercent) : nil
         // The live endpoint distinguishes "this plan has no 5-hour window" from "unknown",
-        // so name the absent window rather than showing --% as if the read had failed.
+        // so the absent window is removed rather than shown as if the read had failed.
         let codexNoFiveHour = codexFresh && summary.codex.official?.available == true
             && summary.codex.official?.fiveHour == nil && summary.codex.official?.fiveHourExplicitlyNull == true
-        // The plan simply has no such window: leave the percent cell empty and say so in
-        // the wider reset cell, instead of a "None / —" pair that reads like a failed read.
         // Only hide the row on a positive "no such window" answer from fresh live data;
-        // while loading or after a failed read the row stays and shows --%.
+        // while loading or after a failed read the row stays and shows as unknown.
         let hideCodexFiveHour = codexNoFiveHour && allowHidingCodexFiveHour
         setCodexFiveHourVisible(!hideCodexFiveHour)
-        codexFivePercent.stringValue = codexNoFiveHour ? "--%" : formatPercent(codexFiveRemaining)
-        codexWeekPercent.stringValue = formatPercent(codexWeekRemaining)
-        codexFiveReset.stringValue = codexNoFiveHour ? "--" : formatReset(codexFresh ? primary?.resets_at : nil, compact: false)
-        codexWeekReset.stringValue = formatRecovery(codexFresh ? secondary?.resets_at : nil, remaining: codexWeekRemaining, compact: true)
-        claudeFivePercent.stringValue = formatPercent(claudeFiveRemaining)
-        claudeWeekPercent.stringValue = formatPercent(claudeWeekRemaining)
-        claudeScopedPercent.stringValue = formatPercent(claudeScopedRemaining)
-        // Current-session reset time is always the primary fact for the 5-hour row.
-        // Do not replace it with "At 100%" when the official response supplies a time.
-        claudeFiveReset.stringValue = formatResetDateTime(claudeFresh ? claude?.fiveHour?.resetsAt : nil)
-        claudeWeekReset.stringValue = formatResetDateTime(claudeFresh ? claude?.weekAll?.resetsAt : nil)
-        claudeScopedReset.stringValue = formatResetDateTime(claudeFresh ? claude?.weekScoped?.resetsAt : nil)
+        codexFive.render(remaining: codexNoFiveHour ? nil : codexFiveRemaining,
+                         resetText: formatResetHint(codexFresh ? primary?.resets_at : nil))
+        // A fully recovered Codex week has nothing left to wait for; the full bar says so.
+        codexWeek.render(remaining: codexWeekRemaining,
+                         resetText: (codexWeekRemaining ?? 0).rounded() >= 100 ? "" : formatResetHint(codexFresh ? secondary?.resets_at : nil))
+        // Claude: the official reset time is shown whenever it exists, even at 100%.
+        claudeFive.render(remaining: claudeFiveRemaining, resetText: formatResetHint(claudeFresh ? claude?.fiveHour?.resetsAt : nil))
+        claudeWeek.render(remaining: claudeWeekRemaining, resetText: formatResetHint(claudeFresh ? claude?.weekAll?.resetsAt : nil))
+        claudeScoped.render(remaining: claudeScopedRemaining, resetText: formatResetHint(claudeFresh ? claude?.weekScoped?.resetsAt : nil))
         // Whichever model the plan scopes its weekly window to ("Fable", "Sonnet", ...).
         if let scopedLabel = claude?.weekScoped?.label, !scopedLabel.isEmpty {
             claudeScopedLabel.stringValue = scopedLabel
@@ -2524,11 +3158,12 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         // Codex snapshots come from Codex CLI runs only, so they can be hours stale while
         // the Codex app shows a different number. Say so rather than looking live.
         let recorded = summary.codex.official?.source == "session_record" && codexFresh
-        titleLabel.stringValue = recorded
+        setCodexTitle(suffix: recorded
             ? strings.recordedTime(formatGeneratedAt(summary.codex.official?.fetchedAt ?? ""))
-            : strings.codexTitle + freshnessSuffix(codexFresh)
-        claudeTitle.stringValue = strings.claudeTitle + (claudeFresh
-            ? strings.dataTime(formatGeneratedAt(claude?.fetchedAt ?? "")) : strings.staleData)
+            : (codexFresh ? nil : strings.staleData))
+        claudeMeta.stringValue = claudeFresh ? strings.dataTime(formatGeneratedAt(claude?.fetchedAt ?? "")) : strings.staleData
+        claudeMeta.textColor = claudeFresh ? Palette.faint : .secondaryLabelColor
+        updateGemini(summary.gemini)
         if isRefreshing && pendingManualRefresh {
             setStatus(strings.updating)
         } else if codexFresh && claudeFresh, let completedAt = lastCompletedAt {
@@ -2540,6 +3175,32 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Gemini：觀測超過 30 分鐘或重設時間已過就是未知（不能假設回滿）。它的狀態不影響右上角
+    // 「更新」狀態列，因為它本來就只在背景偶爾查一次。
+    private func updateGemini(_ gemini: GeminiSummary?) {
+        let strings = Strings.current
+        setGeminiVisible(gemini?.installed == true)
+        guard let gemini, gemini.installed == true else { return }
+        let fresh = gemini.available == true && isFresh(gemini.observedAt, source: "gemini_agy")
+        let now = Date().timeIntervalSince1970
+        // 每個視窗各自檢查：重設時間已過就是未知，不假設回滿。
+        func usable(_ limit: GeminiLimit?) -> (Double, Double)? {
+            guard fresh, let reset = limit?.resetsAt, reset > now, let value = limit?.remainingPercent else { return nil }
+            return (min(max(value, 0), 100), reset)
+        }
+        let five = usable(gemini.fiveHour)
+        let week = usable(gemini.week)
+        geminiFive.render(remaining: five?.0, resetText: formatResetHint(five?.1))
+        geminiWeek.render(remaining: week?.0, resetText: formatResetHint(week?.1))
+        let querying = ["started", "running", "queued", "explicit"].contains(gemini.refresh ?? "")
+            || ["queued", "running"].contains(gemini.attemptState ?? "")
+        let hasData = five != nil || week != nil
+        if hasData { geminiMeta.stringValue = strings.dataTime(formatGeneratedAt(gemini.observedAt ?? "")) }
+        else if querying { geminiMeta.stringValue = strings.geminiQuerying }
+        else { geminiMeta.stringValue = strings.staleData }
+        geminiMeta.textColor = hasData ? Palette.faint : .secondaryLabelColor
+    }
+
     private func isFresh(_ timestamp: String?, source: String? = nil) -> Bool {
         guard let timestamp else { return false }
         let parser = ISO8601DateFormatter()
@@ -2547,7 +3208,9 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         guard let date = parser.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp) else { return false }
         let age = Date().timeIntervalSince(date)
         // app_server: the Codex app-server is polled at most once per ten minutes.
+        // gemini_agy: Gemini 背景最多每 10 分鐘查一次，30 分鐘內的觀測仍可用。
         let lifetime: Double = source == "session_record" ? 172800
+            : source == "gemini_agy" ? 1800
             : ((source?.hasPrefix("oauth_") ?? false) || source == "app_server" ? 600 : 180)
         return age >= -5 && age <= lifetime
     }
@@ -2561,37 +3224,21 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         return min(max(100 - used, 0), 100)
     }
 
-    private func formatPercent(_ value: Double?) -> String {
-        guard let value else { return "--%" }
-        return String(format: "%.0f%%", value)
-    }
-
-    private func formatReset(_ epochSeconds: Double?, compact: Bool) -> String {
-        guard let epochSeconds else { return "--" }
-        let date = Date(timeIntervalSince1970: epochSeconds)
-        let formatter = DateFormatter()
-        formatter.locale = Locale.current
-        formatter.timeZone = .current
-        // Fixed-width numeric forms so every reset cell is the same visual size: MM/dd for
-        // dates, 24-hour HH:mm for times (never "下午 12:..." truncated by the column).
-        formatter.dateFormat = compact ? "MM/dd" : "HH:mm"
-        return formatter.string(from: date)
-    }
-
-    private func formatResetDateTime(_ epochSeconds: Double?) -> String {
-        guard let epochSeconds else { return "--" }
+    // Short reset hint beside the percent: inside the next 24 hours a relative time
+    // ("in 4h", "4 小時後"; under an hour "in 38m"), otherwise the date ("12/08").
+    // Unknown or already-passed resets show nothing rather than a guess.
+    private func formatResetHint(_ epochSeconds: Double?, now: Date = Date()) -> String {
+        guard let epochSeconds else { return "" }
+        let strings = Strings.current
+        let seconds = epochSeconds - now.timeIntervalSince1970
+        guard seconds > 0 else { return "" }
+        if seconds < 3600 { return strings.minutesLater(max(1, Int((seconds / 60).rounded(.up)))) }
+        if seconds < 86400 { return strings.hoursLater(max(1, Int((seconds / 3600).rounded()))) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
-        formatter.dateFormat = "MM/dd HH:mm"
+        formatter.dateFormat = "MM/dd"
         return formatter.string(from: Date(timeIntervalSince1970: epochSeconds))
-    }
-
-    private func formatRecovery(_ epochSeconds: Double?, remaining: Double?, compact: Bool) -> String {
-        if let remaining, remaining.rounded() >= 100 {
-            return Strings.current.already100
-        }
-        return formatReset(epochSeconds, compact: compact)
     }
 
     private func formatGeneratedAt(_ isoString: String) -> String {
@@ -2604,21 +3251,6 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         output.locale = Locale.current
         output.dateFormat = "HH:mm"
         return output.string(from: date)
-    }
-
-    private static func label(size: CGFloat, weight: NSFont.Weight, color: NSColor = .white, monoDigits: Bool = false) -> NSTextField {
-        let label = NSTextField(labelWithString: "")
-        // Monospaced digits for the numeric columns: proportional digits give "08/18" and
-        // "23:59" different widths, so a right-aligned column still looks ragged on its
-        // left edge. Equal-width figures make both edges line up.
-        label.font = monoDigits
-            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
-            : NSFont.systemFont(ofSize: size, weight: weight)
-        label.textColor = color
-        label.backgroundColor = .clear
-        label.isBordered = false
-        label.lineBreakMode = .byTruncatingTail
-        return label
     }
 }
 
@@ -2665,14 +3297,28 @@ func runHeadless(_ command: String) -> Never {
         // language had already landed.
         var problems: [String] = []
         var fiveRowHeight: CGFloat = 0
+        // Columns never overlap, the bar keeps a usable length, and the header pieces fit.
+        let columnsOK = Metrics.labelX + Metrics.labelWidth <= Metrics.barX
+            && Metrics.barX + Metrics.barWidth <= Metrics.resetX
+            && Metrics.resetX + Metrics.resetWidth <= Metrics.percentX
+            && Metrics.percentX + Metrics.percentWidth <= Metrics.width - Metrics.padding
+            && Metrics.barWidth >= Metrics.pt(60)
+            && Metrics.padding + Metrics.titleWidth + Metrics.statusMaxWidth + Metrics.iconSize <= Metrics.width - Metrics.padding
+            && Metrics.nameWidth + Metrics.metaWidth <= Metrics.width - 2 * Metrics.padding
+        print("menu bar font \(TypeScale.base)pt (panel base), scale \(String(format: "%.3f", TypeScale.scale))")
+        print("columns: label \(Int(Metrics.labelWidth)) | bar \(Int(Metrics.barWidth)) | reset \(Int(Metrics.resetWidth)) | percent \(Int(Metrics.percentWidth)), panel width \(Int(Metrics.width))pt  \(columnsOK ? "ok" : "PROBLEM")")
+        if !columnsOK { problems.append("row or header columns overlap") }
+        // 有沒有 Gemini 區塊兩種都量；Codex 5 小時列在或不在也各量一次。
+        for geminiShown in [false, true] {
         for codexRows in [2, 1] {
         Metrics.codexRowCount = codexRows
-        let layoutName = codexRows == 2 ? "5-row" : "4-row"
-        print("== layout \(layoutName) (Codex rows: \(codexRows)), panel height \(Int(Metrics.height))pt ==")
+        Metrics.geminiVisible = geminiShown
+        let layoutName = (codexRows == 2 ? "5-row" : "4-row") + (geminiShown ? "+gemini" : "")
+        print("== layout \(layoutName) (Codex rows: \(codexRows), Gemini: \(geminiShown ? "shown" : "hidden")), panel \(Int(Metrics.width))x\(Int(Metrics.height))pt ==")
         // Vertical geometry: every visible row inside the panel, in order, without overlap,
         // and the divider and Claude title between the last Codex row and the first Claude row.
-        let visibleRows = codexRows == 2 ? [0, 1, 2, 3, 4] : [1, 2, 3, 4]
-        var previousBottom = Metrics.colHeaderY  // y of the element above, AppKit coordinates
+        let visibleRows = (codexRows == 2 ? [0, 1, 2, 3, 4] : [1, 2, 3, 4]) + (geminiShown ? [5, 6] : [])
+        var previousBottom = Metrics.codexTitleY  // y of the element above, AppKit coordinates
         var geometryOK = true
         for index in visibleRows {
             let y = Metrics.rowY(index)
@@ -2685,6 +3331,11 @@ func runHeadless(_ command: String) -> Never {
                     problems.append("\(layoutName) divider/title out of order") }
                 previousBottom = Metrics.claudeTitleY
             }
+            if index == 4 && geminiShown {
+                if !(Metrics.geminiDividerY + 1 <= y && Metrics.geminiTitleY + Metrics.titleHeight <= Metrics.geminiDividerY) { geometryOK = false
+                    problems.append("\(layoutName) Gemini divider/title out of order") }
+                previousBottom = Metrics.geminiTitleY
+            }
         }
         // The 4-row panel must be exactly one row pitch shorter than the 5-row one.
         if codexRows == 2 { fiveRowHeight = Metrics.height }
@@ -2692,51 +3343,57 @@ func runHeadless(_ command: String) -> Never {
         if Metrics.height != expectedHeight { geometryOK = false
             problems.append("\(layoutName) height \(Metrics.height) != \(expectedHeight)") }
         // The last row must sit exactly one bottom padding above the panel's bottom edge.
-        if Metrics.rowY(4) != Metrics.topPadding { geometryOK = false
-            problems.append("\(layoutName) bottom padding \(Metrics.rowY(4)) != \(Metrics.topPadding)") }
+        if Metrics.rowY(Metrics.lastRowIndex) != Metrics.topPadding { geometryOK = false
+            problems.append("\(layoutName) bottom padding \(Metrics.rowY(Metrics.lastRowIndex)) != \(Metrics.topPadding)") }
+        // Compact target: even the tallest layout (every section, both Codex rows) stays
+        // within the scaled 200pt design target.
+        if Metrics.height > Metrics.heightTarget { geometryOK = false
+            problems.append("\(layoutName) height \(Metrics.height) exceeds the \(Int(Metrics.heightTarget))pt compact target") }
         print("geometry \(layoutName): \(geometryOK ? "ok" : "PROBLEM")")
+        }
+        }
         for language in [Language.zhHant, Language.english] {
             let strings = Strings.about(language)
-            let title = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            let caption = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-            let row = NSFont.systemFont(ofSize: 19, weight: .bold)
-            let value = NSFont.systemFont(ofSize: 19, weight: .semibold)
             let checks: [(String, String, CGFloat, NSFont)] = [
-                // Worst case for the titles is the Codex one with a stale-data suffix.
-                ("codexTitle", strings.codexTitle + " · 12h", Metrics.titleWidth, title),
-                ("claudeTitle", strings.claudeTitle + strings.dataTime("23:59"), Metrics.claudeTitleWidth, title),
-                ("codexRecordTitle", strings.recordedTime("23:59"), Metrics.titleWidth, title),
-                ("remainingHeader", strings.remainingHeader, Metrics.percentWidth, caption),
-                ("resetHeader", strings.resetHeader, Metrics.resetWidth, caption),
-                ("fiveHour", strings.fiveHour, Metrics.labelWidth, row),
-                ("oneWeek", strings.oneWeek, Metrics.labelWidth, row),
-                ("already100", strings.already100, Metrics.resetWidth, value),
-                ("resetDateTime", "12/31 23:59", Metrics.resetWidth, value),
-                ("codexStaleTitle", strings.codexTitle + strings.staleData, Metrics.titleWidth, title),
-                ("claudeStaleTitle", strings.claudeTitle + strings.staleData, Metrics.claudeTitleWidth, title),
-                ("noWindowOnPlan", strings.noWindowOnPlan, Metrics.resetWidth, value),
-                ("updating", strings.updating, Metrics.statusMaxWidth, caption),
-                ("updateFailed", strings.updateFailed, Metrics.statusMaxWidth, caption),
-                ("lastUpdated", strings.lastUpdated("23:59"), Metrics.statusMaxWidth, caption),
+                // Worst case for the Codex heading is the name plus the recorded-time suffix,
+                // measured entirely in the heading font (wider than the real suffix font).
+                ("codexStaleTitle", strings.codexTitle + "  " + strings.staleData, Metrics.titleWidth, Fonts.title),
+                ("codexRecordTitle", strings.codexTitle + "  " + strings.recordedTime("23:59"), Metrics.titleWidth, Fonts.title),
+                ("claudeTitle", strings.claudeTitle, Metrics.nameWidth, Fonts.title),
+                ("geminiTitle", strings.geminiTitle, Metrics.nameWidth, Fonts.title),
+                ("dataTime", strings.dataTime("23:59"), Metrics.metaWidth, Fonts.meta),
+                ("staleData", strings.staleData, Metrics.metaWidth, Fonts.meta),
+                ("geminiQuerying", strings.geminiQuerying, Metrics.metaWidth, Fonts.meta),
+                ("fiveHour", strings.fiveHour, Metrics.labelWidth, Fonts.rowLabel),
+                ("oneWeek", strings.oneWeek, Metrics.labelWidth, Fonts.rowLabel),
+                ("modelSonnet", "Sonnet", Metrics.labelWidth, Fonts.rowLabel),
+                ("percent100", "100%", Metrics.percentWidth, Fonts.percent),
+                ("minutesLater", strings.minutesLater(59), Metrics.resetWidth, Fonts.reset),
+                ("hoursLater", strings.hoursLater(23), Metrics.resetWidth, Fonts.reset),
+                ("resetDate", "12/31", Metrics.resetWidth, Fonts.reset),
+                ("updating", strings.updating, Metrics.statusMaxWidth, Fonts.meta),
+                ("updateFailed", strings.updateFailed, Metrics.statusMaxWidth, Fonts.meta),
+                ("lastUpdated", strings.lastUpdated("23:59"), Metrics.statusMaxWidth, Fonts.meta),
             ]
             for (name, text, limit, font) in checks {
-                let width = (text as NSString).size(withAttributes: [.font: font]).width
+                // +4: an NSTextField label draws its text inside a small inset on each side.
+                let width = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 4
                 let status = width > limit ? "OVERFLOW" : "ok"
                 print(String(format: "%-8s %-16s %6.1f / %5.0f  %@",
                              (language.rawValue as NSString).utf8String!, (name as NSString).utf8String!,
                              width, limit, status))
                 if width > limit {
-                    problems.append("\(layoutName) \(language.rawValue) \(name): \(Int(width))pt in a \(Int(limit))pt column")
+                    problems.append("\(language.rawValue) \(name): \(Int(width))pt in a \(Int(limit))pt column")
                 }
             }
         }
-        }
         Metrics.codexRowCount = 2
+        Metrics.geminiVisible = false
         guard problems.isEmpty else {
             FileHandle.standardError.write(Data(("\n" + problems.joined(separator: "\n") + "\n").utf8))
             exit(1)
         }
-        print("\nno overflow in either language, in both the 5-row and 4-row layouts")
+        print("\nno overflow in either language, in the 5-row and 4-row layouts, with and without Gemini")
     case "--check-row-toggle":
         // Exercises hide/restore of the Codex 5-hour row through loading, failure, language
         // switch, missing key, stale data and recovery, on a panel that is never shown.
@@ -2793,8 +3450,17 @@ APP="$BUILD_DIR/AgentUsageWidget.app"
 
 mkdir -p "$BUILD_DIR" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -o "$BIN" "$ROOT/Sources/AgentUsageWidget/main.swift"
+# 先刪舊執行檔再複製：直接覆蓋同一個檔案時，系統仍記著舊簽章，執行時會被強制結束。
+rm -f "$APP/Contents/MacOS/AgentUsageWidget"
 cp "$BIN" "$APP/Contents/MacOS/AgentUsageWidget"
 cp "$ROOT/App/Info.plist" "$APP/Contents/Info.plist"
+# 對整個 .app 重新做 ad hoc 簽章（連結器只簽了執行檔本身，放進 bundle 後簽章與內容不符），
+# 簽完驗證，失敗就停，不啟動簽章失效的 App。
+codesign --force --sign - "$APP"
+if ! codesign -v "$APP"; then
+  echo "AgentUsageWidget.app 簽章驗證失敗，未啟動。" >&2
+  exit 1
+fi
 
 if command -v pgrep >/dev/null 2>&1 && pgrep -x AgentUsageWidget >/dev/null 2>&1; then
   echo "AgentUsageWidget is already running."
