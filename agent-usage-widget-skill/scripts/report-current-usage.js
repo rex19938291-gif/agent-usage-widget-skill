@@ -166,6 +166,23 @@ function buildReport(summary, source) {
     `- 1 週：${percent(claudeWeekRemaining)}${recoveryText(claude?.weekAll?.resetsAt, claudeWeekRemaining, true)}`,
     `- ${claudeScopedLabel}：${percent(claudeScopedRemaining)}${recoveryText(claudeScoped?.resetsAt, claudeScopedRemaining, true)}`,
   ];
+  // Gemini（Antigravity）：只有本機找得到 agy 才列出；小工具用 agy 的 /usage 指令最多每 10 分鐘查一次（不耗額度）。
+  const gemini = summary.gemini;
+  if (gemini?.installed) {
+    const geminiFive = gemini.fiveHour?.remainingPercent;
+    const geminiWeek = gemini.week?.remainingPercent;
+    const observed = gemini.observedAt ? `（觀測 ${formatGeneratedAt(gemini.observedAt)}）` : "";
+    lines.push(
+      "",
+      `Gemini${observed}`,
+      `- 5 小時：${percent(Number.isFinite(geminiFive) ? geminiFive : null)}${recoveryText(gemini.fiveHour?.resetsAt, geminiFive, true)}`,
+      `- 1 週：${percent(Number.isFinite(geminiWeek) ? geminiWeek : null)}${recoveryText(gemini.week?.resetsAt, geminiWeek, true)}`,
+    );
+    if (["started", "running"].includes(gemini.refresh)) lines.push("- 背景查詢中，稍後再看會更新。");
+    if (gemini.lastError) lines.push(`- 上次查詢失敗：${gemini.lastError}`);
+    else if (!gemini.available && gemini.error === "stale_usage") lines.push("- 資料超過 30 分鐘未更新，視為未知。");
+    else if (!gemini.available && gemini.error === "gemini_reset_passed") lines.push("- 重設時間已過，新視窗用量未知。");
+  }
   if (forceLive && summary.claude?.official?.cache === "stale") {
     lines.push("", "Claude 即時刷新暫時失敗，已改用小工具最近一次快取資料。");
   }

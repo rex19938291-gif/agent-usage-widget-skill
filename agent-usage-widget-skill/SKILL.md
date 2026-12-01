@@ -231,16 +231,40 @@ Both services prefer official observations and retain bounded local fallbacks.
 - Claude final fallback: the existing Desktop cookie store and `Claude Safe Storage`,
   sent only to `https://claude.ai/api/organizations/<org_uuid>/usage`.
 
+- Gemini (Antigravity, optional): only through the local Antigravity CLI `agy`
+  (`$AGY_BIN`, else `$HOME/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`).
+  Without it the whole Gemini block is omitted, with no error. The source is the CLI's own
+  built-in command `agy -p "/usage" --output-format json`, which **calls no model and costs no
+  quota** (all usage counters 0, `num_turns` 0, about 3–4 seconds). Only the group named
+  `Gemini Models` in `command.data.groups` is read; its `buckets` are classified by `window`
+  (`5h`, `weekly`), never by order or id. A bucket whose `reset_time` is the 1970 epoch is unused
+  and ignored; other groups (Claude/GPT through Antigravity) are not shown. A missing Gemini
+  group or unusable output counts as a failure. Polling matches the Codex app-server: the
+  60-second cycle only reads `.cache/gemini-quota.json` (per-window percentages, reset times,
+  observation time and attempt state; never the raw reply) and, at most once per ten minutes
+  (failures included), starts a detached `--gemini-worker`; `--manual` may ask again after 60
+  seconds, `--refresh-gemini` queries in the foreground. The worker holds a lock (one at a time),
+  kills the `agy` process group after 30 seconds, runs with a minimal environment (no agent/API
+  token or proxy variables) in a fresh empty directory, and records a failed start or query as a
+  failed attempt. Corrupt cache times are ignored, and any Gemini error leaves the Claude and
+  Codex report intact.
+
 Windows are identified by their **duration**, never by their position in the response.
 Neither API keeps a fixed slot per window: on a Codex plan with no 5-hour limit,
 `primary_window` is the weekly one and `secondary_window` is null.
 
 ## 顯示方式
 
-- Codex：`5 小時` 與 `1 週`。若方案本身沒有 5 小時視窗，顯示「此方案無此限制」，不要顯示為讀取失敗。
-- Claude：`5 小時`、`1 週`，以及方案綁定的單一模型週視窗。該模型名稱由 API 決定（例如 `Fable` 或 `Sonnet`），不可寫死。
+- 字級：執行時讀 `NSFont.menuBarFont(ofSize: 0).pointSize`（選單列字級，一般 Mac 為 13 點）當基準，不寫死。列標籤、重置時間、資料時間、「更新 hh:mm」、「—」都用這個大小；服務名稱與百分比大 1 點。寬高、列高、間距都按「基準 ÷ 10.5」等比放大，文字欄寬依中英文最長字串實測決定，所以不會截斷。13 點基準時：寬 312 點，高度 Codex＋Claude 173 點、加 Gemini 244 點，Codex 無 5 小時視窗時各少 20 點。
+- 面板（2026-12 改版）：半透明毛玻璃卡片（底層 `NSVisualEffectView` `.popover`、behind-window、不透明度 0.7、圓角隨字級放大（13 點基準時 20 點）；無邊線、無內緣高光、無外陰影；只有背景變透，文字與進度條維持原本濃度；深色外觀下文字加極淡陰影保可讀，且資料時間、重置提示、「更新 hh:mm」改用白色 0.72，有資料的列標籤用白色 0.85（比時間字亮），無資料暗列與「—」用白色 0.5；淺色外觀不加陰影、維持系統灰），文字全用系統語意色，深淺色外觀都可讀。
+- 每塊只有服務名稱小標（`Codex`／`Claude`／`Gemini`），右側極小灰字是資料時間；資料過期顯示「舊資料」，Codex 只用 CLI 紀錄時標「紀錄 hh:mm」。全面板只有 Codex 小標右側一個刷新鈕，旁邊是整體狀態（更新 hh:mm／更新中…／更新失敗）。
+- 每列：左側標籤＋細膠囊進度條（長度＝**剩餘**比例）＋重置提示小灰字＋右側百分比（SF Pro Rounded 等寬數字）。進度條不分顏色等級：深色外觀填色為白色（不透明度 0.92）、軌道白色 0.18；淺色外觀改用高不透明度的系統文字色填色、軌道黑色 0.12，確保看得清楚；文字不上色。重置提示：24 小時內顯示相對時間（`4 小時後`、不到 1 小時 `38 分後`；英文 `in 4h`／`in 38m`），更久顯示 `MM/dd`；沒有重置時間或已過就留空。數字變動時淡入 0.14 秒，系統開「減少動態效果」時不動。
+- 未知資料：標籤變暗、百分比顯示 `—`、不畫進度條、不顯示重置提示（不再用 `--%` 佔滿整列）。
+- Codex：`5 小時` 與 `1 週`。只有新鮮的即時資料明確說方案沒有 5 小時視窗時才移除該列；讀取中、失敗或過期一律保留並顯示未知，不要顯示為讀取失敗。Codex `1 週` 已回滿 100% 時不顯示重置提示。
+- Claude：`5 小時`、`1 週`，以及方案綁定的單一模型週視窗。該模型名稱由 API 決定（例如 `Fable` 或 `Sonnet`），不可寫死。只要官方提供 `resetsAt` 就顯示重置提示，即使是 100%。
+- Gemini（只有本機有 `agy` 才出現在 Claude 下方）：`5 小時` 與 `1 週` 兩行，皆為 `Gemini Models` 群組的剩餘％，小標右側是觀測時間；背景查詢中標「查詢中」。觀測超過 30 分鐘或該視窗重設時間已過一律顯示未知，不假設回滿。Antigravity 附帶的 Claude／GPT 群組不顯示。查詢用 agy 內建 `/usage`，不耗額度（規則見 Data Sources）。
 - 百分比代表**可用**額度，不是已使用額度。
-- 對話查詢應同時顯示查詢時間、資料生成時間，以及各窗口回復 100% 的日期與時間。Claude 的 `5 小時`、`1 週`、模型週視窗只要官方提供 `resetsAt`，右欄一律顯示 `MM/dd HH:mm`，即使百分比是 100% 也不得用「已是 100%」取代。官方沒有 active session／`resetsAt` 時才顯示無法取得，不得用「現在加五小時」或其他推算值猜測。
+- 對話查詢（`usage-summary.js --text`，與面板分開）應同時顯示查詢時間、資料生成時間，以及各窗口回復 100% 的日期與時間。Claude 的 `5 小時`、`1 週`、模型週視窗只要官方提供 `resetsAt`，一律顯示 `MM/dd HH:mm`，即使百分比是 100% 也不得用「已是 100%」取代。官方沒有 active session／`resetsAt` 時才顯示無法取得，不得用「現在加五小時」或其他推算值猜測。
 - 小工具本身支援繁體中文與英文（右鍵選單切換，預設跟隨系統語言）。面板是固定像素格線，
   較長的字串會被靜默截斷成 `…` 而不是換行；改動任何面板字串後要跑 `--check-layout` 確認。
 - 小工具維持低干擾桌面層級；一般 App 視窗可以覆蓋它。只有右上角的重新整理圖示可點擊，其餘區域點擊穿透。
@@ -362,6 +386,7 @@ change login or create a scheduler as part of quota recovery. Real authenticated
 must be verified separately from the offline suite.
 
 Run the offline regression suite from the repository root with
-`node --test tests/usage-freshness.test.cjs`, then compile the widget and run
+`node --test tests/usage-freshness.test.cjs tests/gemini-quota.test.cjs` (the Gemini suite uses a
+fake `agy`; real `agy` access is verified separately with `--quota-only --refresh-gemini --text`), then compile the widget and run
 `AgentUsageWidget --check-layout`. Restart only the identified installed widget process
 and verify its executable path. Passing offline tests does not prove live quota access.
