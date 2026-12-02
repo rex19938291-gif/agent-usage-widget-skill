@@ -52,7 +52,8 @@ function fixture(t, injection = '') {
   fs.writeFileSync(script, source.replace('main().catch(', `${OFFLINE_MOCKS}\n${injection}\nmain().catch(`));
   // 假 agy：記錄被呼叫的參數、工作目錄與環境變數名稱，再照設定輸出或睡覺。
   const agy = path.join(home, 'fake-agy');
-  const setAgy = ({output = usageOutput(), sleep = 0, exit = 0} = {}) => {
+  const setAgy = ({output = usageOutput(), sleep = 0, exit = 0, stderr = ''} = {}) => {
+    fs.writeFileSync(path.join(home, 'agy-stderr.txt'), stderr);
     fs.writeFileSync(path.join(home, 'agy-output.json'), output);
     fs.writeFileSync(agy, `#!/bin/bash
 echo $$ >> "${home}/agy-pids"
@@ -61,6 +62,9 @@ printf '%s\\n' "$@" > "${home}/agy-args"
 pwd > "${home}/agy-cwd"
 ls -A > "${home}/agy-cwd-listing"
 env | cut -d= -f1 | sort > "${home}/agy-env"
+echo "$PATH" > "${home}/agy-path"
+open "https://example.invalid/should-not-open" >> "${home}/agy-open-result" 2>&1; echo "open-exit=$?" >> "${home}/agy-open-result"
+cat "${home}/agy-stderr.txt" >&2
 if [ ${sleep} -gt 0 ]; then sleep ${sleep} & echo $! > "${home}/agy-sleep-pid"; wait; fi
 cat "${home}/agy-output.json"
 exit ${exit}
@@ -174,7 +178,11 @@ test('--refresh-gemini：呼叫 /usage，只存百分比與時間、不轉送金
   assert.equal(cache.attemptState, 'succeeded');
   assert.ok(!/response|Claude and GPT|buckets|groups/.test(JSON.stringify(cache)), '不存原始回覆，也不帶著舊欄位');
   const args = fs.readFileSync(path.join(f.home, 'agy-args'), 'utf8').trim().split('\n');
-  assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json']);
+  assert.deepEqual(args, ['usage', '--json'], '用不開對話、不會跳登入頁的子指令');
+  const agyPath = fs.readFileSync(path.join(f.home, 'agy-path'), 'utf8').trim().split(':');
+  assert.equal(agyPath[0], path.join(f.cache, 'agy-no-browser'), 'PATH 最前面是擋瀏覽器的目錄');
+  assert.equal(fs.readFileSync(path.join(f.home, 'agy-open-result'), 'utf8').trim(), 'open-exit=0', 'agy 呼叫 open 只會碰到不做事的替身');
+  assert.equal(fs.readFileSync(path.join(f.cache, 'agy-no-browser', 'open'), 'utf8'), '#!/bin/sh\nexit 0\n');
   const env = fs.readFileSync(path.join(f.home, 'agy-env'), 'utf8').split('\n');
   for (const key of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'HTTPS_PROXY', 'AGY_BIN']) assert.ok(!env.includes(key), `${key} 不應轉送`);
   const cwd = fs.readFileSync(path.join(f.home, 'agy-cwd'), 'utf8').trim();
@@ -255,6 +263,36 @@ test('逾時：整組子程序被結束，失敗也記一次嘗試，舊的成�
   assert.ok(await waitFor(() => !pids.some(alive) && !alive(sleepPid), 5000), 'agy 與它的子程序都已結束');
   assert.match(f.run(['--text']), /Gemini 上次查詢失敗：agy_timeout/);
   assert.equal(JSON.parse(f.run(['--manual'])).gemini.refresh, null, '失敗後 60 秒內手動不重試');
+});
+
+test('未登入：記為 agy_not_signed_in，不存錯誤原文，文字報告請使用者登入並附上次成功時間', t => {
+  const f = fixture(t);
+  f.setAgy({output: '', exit: 1, stderr: 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n'});
+  const observedAt = iso(Date.now() - 40 * 60e3);
+  f.writeCache({observedAt, lastAttemptAt: Date.now() - 11 * 60e3, attemptState: 'succeeded', windows: freshWindows()});
+  const data = JSON.parse(f.run(['--refresh-gemini']));
+  assert.equal(data.gemini.lastError, 'agy_not_signed_in');
+  assert.equal(data.gemini.signedOut, true);
+  assert.equal(data.gemini.available, false);
+  assert.equal(data.gemini.fiveHour.remainingPercent, null, '超過 30 分鐘的舊數字不復活');
+  assert.equal(data.gemini.observedAt, observedAt, '仍回報上次成功觀測時間');
+  const cache = f.readCache();
+  assert.equal(cache.attemptError, 'agy_not_signed_in');
+  assert.ok(!/Please sign in/.test(JSON.stringify(cache)), '不存 agy 的錯誤原文');
+  const text = f.run(['--text']);
+  assert.match(text, /Antigravity 尚未登入/);
+  assert.match(text, /Gemini 上次成功讀取：\d\d\/\d\d \d\d:\d\d/);
+  f.setAgy({output: '', exit: 1, stderr: 'some other failure\n'});
+  f.writeCache({...f.readCache(), lastAttemptAt: Date.now() - 11 * 60e3});
+  assert.equal(JSON.parse(f.run(['--refresh-gemini'])).gemini.lastError, 'agy_exit_nonzero');
+});
+
+test('子指令的輸出沒有 command 包裝層也能解析', t => {
+  const {parseAgyUsage} = loadFunctions(t);
+  const groups = JSON.parse(usageOutput()).command.data.groups;
+  assert.equal(parseAgyUsage(JSON.stringify({groups})).gemini.fiveHour.remainingPercent, 94.2);
+  assert.equal(parseAgyUsage(JSON.stringify({data: {groups}})).gemini.week.remainingPercent, 97.8);
+  assert.deepEqual(parseAgyUsage(JSON.stringify({status: 'ERROR', groups})), {error: 'agy_not_success'});
 });
 
 test('缺 Gemini 組：記為失敗，不覆蓋舊數字', t => {

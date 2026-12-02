@@ -166,7 +166,7 @@ function buildReport(summary, source) {
     `- 1 週：${percent(claudeWeekRemaining)}${recoveryText(claude?.weekAll?.resetsAt, claudeWeekRemaining, true)}`,
     `- ${claudeScopedLabel}：${percent(claudeScopedRemaining)}${recoveryText(claudeScoped?.resetsAt, claudeScopedRemaining, true)}`,
   ];
-  // Gemini（Antigravity）：只有本機找得到 agy 才列出；小工具用 agy 的 /usage 指令最多每 10 分鐘查一次（不耗額度）。
+  // Gemini（Antigravity）：只有本機找得到 agy 才列出；小工具用 `agy usage --json` 最多每 10 分鐘查一次（不耗額度、不開登入頁）。
   const gemini = summary.gemini;
   if (gemini?.installed) {
     const geminiFive = gemini.fiveHour?.remainingPercent;
@@ -179,7 +179,8 @@ function buildReport(summary, source) {
       `- 1 週：${percent(Number.isFinite(geminiWeek) ? geminiWeek : null)}${recoveryText(gemini.week?.resetsAt, geminiWeek, true)}`,
     );
     if (["started", "running"].includes(gemini.refresh)) lines.push("- 背景查詢中，稍後再看會更新。");
-    if (gemini.lastError) lines.push(`- 上次查詢失敗：${gemini.lastError}`);
+    if (gemini.lastError === "agy_not_signed_in") lines.push("- Antigravity 尚未登入：請在終端機執行一次 agy 完成登入，之後小工具會自己續讀。");
+    else if (gemini.lastError) lines.push(`- 上次查詢失敗：${gemini.lastError}`);
     else if (!gemini.available && gemini.error === "stale_usage") lines.push("- 資料超過 30 分鐘未更新，視為未知。");
     else if (!gemini.available && gemini.error === "gemini_reset_passed") lines.push("- 重設時間已過，新視窗用量未知。");
   }
