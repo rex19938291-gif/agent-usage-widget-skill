@@ -234,9 +234,17 @@ Both services prefer official observations and retain bounded local fallbacks.
 - Gemini (Antigravity, optional): only through the local Antigravity CLI `agy`
   (`$AGY_BIN`, else `$HOME/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`).
   Without it the whole Gemini block is omitted, with no error. The source is the CLI's own
-  built-in command `agy -p "/usage" --output-format json`, which **calls no model and costs no
-  quota** (all usage counters 0, `num_turns` 0, about 3–4 seconds). Only the group named
-  `Gemini Models` in `command.data.groups` is read; its `buckets` are classified by `window`
+  subcommand `agy usage --json`, which **opens no conversation, calls no model, costs no quota
+  and takes no dispatch slot** (about 3 seconds). Do **not** go back to
+  `agy -p "/usage" --output-format json`: when the saved sign-in cannot be used (expired, or the
+  Mac just woke with no network) print mode starts the interactive browser sign-in by itself, so
+  a background poll pops a Google sign-in page every ten minutes and its forced stop can leave the
+  sign-in broken (measured 2026-12-02). The subcommand instead exits 1 with "Please sign in" and
+  opens nothing; that is recorded as `agy_not_signed_in`. As a second guard the child's `PATH`
+  starts with `.cache/agy-no-browser/`, which holds a do-nothing `open`, so no future CLI change
+  can open a browser from the widget. Signing in is the user's one manual step: run `agy` once in
+  a terminal. Only the group named
+  `Gemini Models` in the reply's `groups` (top level, `data.groups` or `command.data.groups`) is read; its `buckets` are classified by `window`
   (`5h`, `weekly`), never by order or id. A bucket whose `reset_time` is the 1970 epoch is unused
   and ignored; other groups (Claude/GPT through Antigravity) are not shown. A missing Gemini
   group or unusable output counts as a failure. Polling matches the Codex app-server: the
@@ -246,7 +254,8 @@ Both services prefer official observations and retain bounded local fallbacks.
   seconds, `--refresh-gemini` queries in the foreground. The worker holds a lock (one at a time),
   kills the `agy` process group after 30 seconds, runs with a minimal environment (no agent/API
   token or proxy variables) in a fresh empty directory, and records a failed start or query as a
-  failed attempt. Corrupt cache times are ignored, and any Gemini error leaves the Claude and
+  failed attempt. The CLI's error text is used only to tell "not signed in" from other failures;
+  it is never stored or printed. Corrupt cache times are ignored, and any Gemini error leaves the Claude and
   Codex report intact.
 
 Windows are identified by their **duration**, never by their position in the response.
@@ -262,7 +271,7 @@ Neither API keeps a fixed slot per window: on a Codex plan with no 5-hour limit,
 - 未知資料：標籤變暗、百分比顯示 `—`、不畫進度條、不顯示重置提示（不再用 `--%` 佔滿整列）。
 - Codex：`5 小時` 與 `1 週`。只有新鮮的即時資料明確說方案沒有 5 小時視窗時才移除該列；讀取中、失敗或過期一律保留並顯示未知，不要顯示為讀取失敗。Codex `1 週` 已回滿 100% 時不顯示重置提示。
 - Claude：`5 小時`、`1 週`，以及方案綁定的單一模型週視窗。該模型名稱由 API 決定（例如 `Fable` 或 `Sonnet`），不可寫死。只要官方提供 `resetsAt` 就顯示重置提示，即使是 100%。
-- Gemini（只有本機有 `agy` 才出現在 Claude 下方）：`5 小時` 與 `1 週` 兩行，皆為 `Gemini Models` 群組的剩餘％，小標右側是觀測時間；背景查詢中標「查詢中」。觀測超過 30 分鐘或該視窗重設時間已過一律顯示未知，不假設回滿。Antigravity 附帶的 Claude／GPT 群組不顯示。查詢用 agy 內建 `/usage`，不耗額度（規則見 Data Sources）。
+- Gemini（只有本機有 `agy` 才出現在 Claude 下方）：`5 小時` 與 `1 週` 兩行，皆為 `Gemini Models` 群組的剩餘％，小標右側是觀測時間；背景查詢中標「查詢中」。觀測超過 30 分鐘或該視窗重設時間已過一律顯示未知，不假設回滿；沒有可用數字時小標右側依序顯示：Antigravity 未登入標「未登入」、有過成功觀測標「上次 hh:mm」（超過一天標 `MM/dd`）、從未成功且正在查才標「查詢中」。小工具絕不自己開登入頁；顯示「未登入」時請使用者在終端機執行一次 `agy` 登入。Antigravity 附帶的 Claude／GPT 群組不顯示。查詢用 `agy usage --json`，不耗額度、不占派工件數（規則見 Data Sources）。
 - 百分比代表**可用**額度，不是已使用額度。
 - 對話查詢（`usage-summary.js --text`，與面板分開）應同時顯示查詢時間、資料生成時間，以及各窗口回復 100% 的日期與時間。Claude 的 `5 小時`、`1 週`、模型週視窗只要官方提供 `resetsAt`，一律顯示 `MM/dd HH:mm`，即使百分比是 100% 也不得用「已是 100%」取代。官方沒有 active session／`resetsAt` 時才顯示無法取得，不得用「現在加五小時」或其他推算值猜測。
 - 小工具本身支援繁體中文與英文（右鍵選單切換，預設跟隨系統語言）。面板是固定像素格線，

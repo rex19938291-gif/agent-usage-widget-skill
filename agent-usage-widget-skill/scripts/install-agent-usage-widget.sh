@@ -52,6 +52,8 @@ const TEXT = {
     claudeTitle: "Claude 可用額度",
     geminiTitle: "Gemini 可用額度",
     geminiFailed: (error) => `Gemini 上次查詢失敗：${error}`,
+    geminiSignedOut: "Gemini：Antigravity 尚未登入，請在終端機執行一次 agy 完成登入（小工具不會自動開登入頁）",
+    geminiLastSuccess: (time) => `Gemini 上次成功讀取：${time}`,
     geminiQuerying: "（背景查詢中）",
     fiveHour: "5 小時",
     oneWeek: "1 週",
@@ -70,6 +72,8 @@ const TEXT = {
     claudeTitle: "Claude quota left",
     geminiTitle: "Gemini quota left",
     geminiFailed: (error) => `Gemini last query failed: ${error}`,
+    geminiSignedOut: "Gemini: Antigravity is signed out. Run agy once in a terminal to sign in (the widget never opens the sign-in page).",
+    geminiLastSuccess: (time) => `Gemini last successful read: ${time}`,
     geminiQuerying: " (querying in background)",
     fiveHour: "5 hours",
     oneWeek: "1 week",
@@ -1326,16 +1330,27 @@ function buildText(summary) {
       `${T.fiveHour} ${formatPercent(geminiRemaining)} ${recoveryText(g.fiveHour?.resetsAt, geminiRemaining, false, true)}`,
       `${T.oneWeek} ${formatPercent(geminiWeekRemaining)} ${recoveryText(g.week?.resetsAt, geminiWeekRemaining, false, true)}`,
     );
-    if (g.lastError) lines.push(T.geminiFailed(g.lastError));
+    if (g.lastError === "agy_not_signed_in") lines.push(T.geminiSignedOut);
+    else if (g.lastError) lines.push(T.geminiFailed(g.lastError));
     else if (g.error && g.error !== "gemini_no_data") lines.push(`Gemini: ${g.error}`);
+    // 沒有可用數字時說明上次成功是什麼時候，而不是只留一片未知。
+    if (!g.available && g.observedAt) {
+      const last = new Date(g.observedAt);
+      const two = value => String(value).padStart(2, "0");
+      // 自己組字串：系統的地區格式會夾不固定的空白字元。
+      if (Number.isFinite(last.getTime())) lines.push(T.geminiLastSuccess(`${two(last.getMonth() + 1)}/${two(last.getDate())} ${two(last.getHours())}:${two(last.getMinutes())}`));
+    }
   }
   return lines.join("\n");
 }
 
 // ===== Gemini（Antigravity）額度 =====
-// 來源只有本機 Antigravity CLI（agy）的內建指令 `agy -p "/usage" --output-format json`：
-// 它不呼叫模型（用量全 0）、約 3–4 秒、不消耗額度。取 command.data.groups 裡
-// name 為 "Gemini Models" 那組的 buckets，以 window 欄位（"5h"／"weekly"）辨識，不靠順序或 id。
+// 來源只有本機 Antigravity CLI（agy）的子指令 `agy usage --json`：
+// 它不開對話、不呼叫模型、不消耗額度，也不占派工的同時件數。未登入時約 3 秒內以結束碼 1
+// 回報「Please sign in」，不會開瀏覽器。舊做法 `agy -p "/usage"` 在登入失效（或剛喚醒還沒有網路）時
+// 會自己啟動瀏覽器登入流程，背景每 10 分鐘跳一次登入頁（2026-12-02 實測），所以不再使用。
+// 另外把一個什麼都不做的 `open` 放在子程序 PATH 最前面當保險：就算日後 agy 改了行為，也開不了瀏覽器。
+// 取 groups 裡 name 為 "Gemini Models" 那組的 buckets，以 window 欄位（"5h"／"weekly"）辨識，不靠順序或 id。
 // 仍不讓 60 秒循環等待 agy：需要刷新時另開脫離的背景程序（--gemini-worker），有鎖、一次只跑一個、
 // 30 秒逾時。快取只存各視窗剩餘百分比、重設時間、觀測時間與嘗試狀態，不存原始回覆。
 const GEMINI_CACHE = path.join(CACHE_DIR, "gemini-quota.json");
@@ -1413,8 +1428,9 @@ function parseAgyUsage(stdout) {
   let outer;
   try { outer = JSON.parse(stdout); } catch { return { error: "agy_bad_output" }; }
   if (!outer || typeof outer !== "object") return { error: "agy_bad_output" };
-  if (outer.status !== "SUCCESS") return { error: "agy_not_success" };
-  const groups = outer.command?.data?.groups;
+  // 子指令 `agy usage --json` 與舊的 `-p "/usage"` 包裝層不同，兩種都接受；有 status 欄位時必須是 SUCCESS。
+  if (outer.status !== undefined && outer.status !== "SUCCESS") return { error: "agy_not_success" };
+  const groups = [outer.command?.data?.groups, outer.data?.groups, outer.groups].find(Array.isArray);
   if (!Array.isArray(groups)) return { error: "agy_bad_output" };
   const group = groups.find(item => item && typeof item === "object" && item.name === GEMINI_GROUP_NAME);
   if (!group || !Array.isArray(group.buckets)) return { error: "agy_no_gemini_group" };
@@ -1434,8 +1450,33 @@ function parseAgyUsage(stdout) {
 }
 
 // 子程序不轉送任何代理或 API 金鑰類環境變數，只給最少的幾個。
+// 保險：PATH 最前面放一個不做事的 open，agy 就算想開瀏覽器登入頁也開不了。建不出來就不放（子指令本來就不開）。
+const AGY_NO_BROWSER_DIR = path.join(CACHE_DIR, "agy-no-browser");
+function ensureNoBrowserDir() {
+  try {
+    fs.mkdirSync(AGY_NO_BROWSER_DIR, { recursive: true, mode: 0o700 });
+    const shim = path.join(AGY_NO_BROWSER_DIR, "open");
+    const body = "#!/bin/sh\nexit 0\n";
+    let current = null;
+    try { current = fs.readFileSync(shim, "utf8"); } catch {}
+    if (current !== body) {
+      const temp = `${shim}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(temp, body, { mode: 0o700 });
+      fs.renameSync(temp, shim);
+    }
+    fs.chmodSync(shim, 0o700);
+    return AGY_NO_BROWSER_DIR;
+  } catch { return null; }
+}
+
+// agy 的錯誤訊息只用來分類（未登入或其他），不存、不印。
+function classifyAgyFailure(stderrText) {
+  return /please sign in|not logged in/i.test(String(stderrText || "")) ? "agy_not_signed_in" : "agy_exit_nonzero";
+}
+
 function agyChildEnv(agy) {
-  const env = { HOME, PATH: [path.dirname(agy), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":") };
+  const noBrowser = ensureNoBrowserDir();
+  const env = { HOME, PATH: [noBrowser, path.dirname(agy), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].filter(Boolean).join(":") };
   for (const key of ["USER", "LOGNAME", "TMPDIR", "LANG"]) if (process.env[key]) env[key] = process.env[key];
   return env;
 }
@@ -1445,8 +1486,8 @@ function runAgyUsage(agy) {
     let cwd;
     try { cwd = fs.mkdtempSync(path.join(require("os").tmpdir(), "agent-usage-widget-gemini-")); }
     catch { return resolve({ error: "agy_failed" }); }
-    const args = ["-p", "/usage", "--output-format", "json"];
-    let child, settled = false, resolved = false, exitCode, out = "", received = 0, result = null;
+    const args = ["usage", "--json"];
+    let child, settled = false, resolved = false, exitCode, out = "", err = "", received = 0, result = null;
     let killTimer = null, exitTimer = null;
     const cleanupDir = () => { try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {} };
     // agy 自成一個程序群組，逾時就整組結束，連它開的輔助程序一起。
@@ -1470,14 +1511,17 @@ function runAgyUsage(agy) {
     const complete = () => {
       if (settled) return done();
       settled = true;
-      result = exitCode === 0 ? parseAgyUsage(out) : { error: "agy_exit_nonzero" };
+      result = exitCode === 0 ? parseAgyUsage(out) : { error: classifyAgyFailure(err) };
       done();
     };
     const timer = setTimeout(() => abort({ error: "agy_timeout" }), GEMINI_TIMEOUT_MS);
     try {
-      child = spawn(agy, args, { cwd, env: agyChildEnv(agy), stdio: ["ignore", "pipe", "ignore"], detached: true });
+      child = spawn(agy, args, { cwd, env: agyChildEnv(agy), stdio: ["ignore", "pipe", "pipe"], detached: true });
     } catch { clearTimeout(timer); cleanupDir(); return resolve({ error: "agy_failed" }); }
     child.on("error", () => abort({ error: "agy_failed" }));
+    // 錯誤輸出只留前 4 KB 做分類，其餘丟掉（要持續讀，管線才不會塞住）。
+    child.stderr.on("data", chunk => { if (err.length < 4096) err += chunk.toString("utf8").slice(0, 4096 - err.length); });
+    child.stderr.on("error", () => {});
     child.stdout.on("data", chunk => {
       received += chunk.length;
       if (received > GEMINI_MAX_OUTPUT) return abort({ error: "agy_bad_output" });
@@ -1612,7 +1656,9 @@ function buildGeminiView(cache, refresh, at = Date.now()) {
     week: { ...empty },
     attemptState: typeof cache?.attemptState === "string" ? cache.attemptState : null,
     lastAttemptAt: isoOrNull(cache?.lastAttemptAt),
-    lastError: cache?.attemptState === "failed" ? (cache.attemptError || "agy_failed") : null,
+    // 快取壞掉時錯誤欄位可能不是字串；畫面端只收字串，一律轉成固定代碼。
+    lastError: cache?.attemptState === "failed" ? (typeof cache.attemptError === "string" && /^[a-z_]{1,40}$/.test(cache.attemptError) ? cache.attemptError : "agy_failed") : null,
+    signedOut: cache?.attemptState === "failed" && cache.attemptError === "agy_not_signed_in",
     refresh: refresh || null,
     error: null,
   };
@@ -1846,7 +1892,7 @@ import AppKit
 
 struct UsageSummary: Decodable { let generatedAt: String; let claude: ClaudeSummary; let codex: CodexSummary; let gemini: GeminiSummary? }
 // Gemini（Antigravity）：只有本機找得到 agy 時 installed 才是 true；舊版腳本沒有這個鍵就整塊不顯示。
-struct GeminiSummary: Decodable { let installed: Bool?; let available: Bool?; let observedAt: String?; let fiveHour: GeminiLimit?; let week: GeminiLimit?; let attemptState: String?; let refresh: String?; let error: String? }
+struct GeminiSummary: Decodable { let installed: Bool?; let available: Bool?; let observedAt: String?; let fiveHour: GeminiLimit?; let week: GeminiLimit?; let attemptState: String?; let refresh: String?; let error: String?; let lastError: String?; let signedOut: Bool? }
 struct GeminiLimit: Decodable { let remainingPercent: Double?; let resetsAt: Double? }
 struct ClaudeSummary: Decodable { let official: ClaudeOfficial? }
 struct ClaudeOfficial: Decodable { let source: String?; let available: Bool?; let fetchedAt: String?; let cache: String?; let error: String?; let fiveHour: ClaudeLimit?; let weekAll: ClaudeLimit?; let weekScoped: ClaudeScopedLimit? }
@@ -1910,6 +1956,9 @@ struct Strings {
     let geminiTitle: String
     // Gemini 查詢很慢，在背景跑；標題右側說明正在查，而不是看起來像壞掉。
     let geminiQuerying: String
+    // 讀不到新數字時：未登入就直說，否則標出上次成功的時間，不一直停在「查詢中」。
+    let geminiSignedOut: String
+    let geminiLast: (String) -> String
     let fiveHour: String
     let oneWeek: String
     // Reset times inside the next day read as "in 4h"; anything later as a date.
@@ -1942,6 +1991,8 @@ struct Strings {
         claudeTitle: "Claude",
         geminiTitle: "Gemini",
         geminiQuerying: "查詢中",
+        geminiSignedOut: "未登入",
+        geminiLast: { "上次 \($0)" },
         fiveHour: "5 小時",
         oneWeek: "1 週",
         minutesLater: { "\($0) 分後" },
@@ -1973,6 +2024,8 @@ struct Strings {
         claudeTitle: "Claude",
         geminiTitle: "Gemini",
         geminiQuerying: "querying",
+        geminiSignedOut: "signed out",
+        geminiLast: { "last \($0)" },
         fiveHour: "5 hours",
         oneWeek: "1 week",
         minutesLater: { "in \($0)m" },
@@ -2046,7 +2099,7 @@ private enum Metrics {
     // Codex title carries an optional inline suffix ("· stale", "· recorded 23:59").
     static let titleWidth: CGFloat = width - 2 * padding - statusMaxWidth - iconSize - pt(6)
     static let nameWidth: CGFloat = pt(120)
-    static let metaWidth: CGFloat = fit(both.flatMap { [$0.dataTime("23:59"), $0.staleData, $0.geminiQuerying] }, Fonts.meta)
+    static let metaWidth: CGFloat = fit(both.flatMap { [$0.dataTime("23:59"), $0.staleData, $0.geminiQuerying, $0.geminiSignedOut, $0.geminiLast("23:59"), $0.geminiLast("12/31")] }, Fonts.meta)
 
     // Row columns, left to right.
     static let labelX: CGFloat = padding
@@ -2873,6 +2926,12 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         refreshSucceeded(geminiSummary(#"{"installed":true,"available":false,"refresh":"started","fiveHour":{"remainingPercent":null,"resetsAt":null}}"#))
         expectGemini("gemini querying, no data yet", shown: true, percent: Placeholder.percent, reset: Placeholder.reset)
         if geminiMeta.stringValue != Strings.current.geminiQuerying { problems.append("gemini querying title") }
+        refreshSucceeded(geminiSummary(#"{"installed":true,"available":false,"observedAt":"\#(fortyMinutesAgo)","refresh":"started","attemptState":"running","fiveHour":{"remainingPercent":null,"resetsAt":null}}"#))
+        expectGemini("gemini stale shows last success", shown: true, percent: Placeholder.percent, reset: Placeholder.reset)
+        if !geminiMeta.stringValue.hasPrefix(Strings.current.geminiLast("")) || geminiMeta.stringValue == Strings.current.geminiLast("") { problems.append("gemini last-success title") }
+        refreshSucceeded(geminiSummary(#"{"installed":true,"available":false,"observedAt":"\#(fortyMinutesAgo)","lastError":"agy_not_signed_in","signedOut":true,"fiveHour":{"remainingPercent":null,"resetsAt":null}}"#))
+        expectGemini("gemini signed out", shown: true, percent: Placeholder.percent, reset: Placeholder.reset)
+        if geminiMeta.stringValue != Strings.current.geminiSignedOut { problems.append("gemini signed-out title") }
         refreshFailedUI(); expectGemini("gemini after failed read", shown: true, percent: Placeholder.percent, reset: Placeholder.reset, week: Placeholder.percent)
         refreshSucceeded(geminiSummary(#"{"installed":false}"#)); expectGemini("agy not installed", shown: false)
         refreshSucceeded(withWindow); expectGemini("older script without gemini key", shown: false)
@@ -3196,6 +3255,8 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
             || ["queued", "running"].contains(gemini.attemptState ?? "")
         let hasData = five != nil || week != nil
         if hasData { geminiMeta.stringValue = strings.dataTime(formatGeneratedAt(gemini.observedAt ?? "")) }
+        else if gemini.signedOut == true || gemini.lastError == "agy_not_signed_in" { geminiMeta.stringValue = strings.geminiSignedOut }
+        else if let last = formatLastSuccess(gemini.observedAt) { geminiMeta.stringValue = strings.geminiLast(last) }
         else if querying { geminiMeta.stringValue = strings.geminiQuerying }
         else { geminiMeta.stringValue = strings.staleData }
         geminiMeta.textColor = hasData ? Palette.faint : .secondaryLabelColor
@@ -3239,6 +3300,20 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         formatter.timeZone = .current
         formatter.dateFormat = "MM/dd"
         return formatter.string(from: Date(timeIntervalSince1970: epochSeconds))
+    }
+
+    // 上次成功觀測的時間：24 小時內顯示 HH:mm，更久顯示 MM/dd；沒有或壞掉回 nil。
+    private func formatLastSuccess(_ isoString: String?) -> String? {
+        guard let isoString else { return nil }
+        let withFractionalSeconds = ISO8601DateFormatter()
+        withFractionalSeconds.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = withFractionalSeconds.date(from: isoString) ?? ISO8601DateFormatter().date(from: isoString) else { return nil }
+        let age = Date().timeIntervalSince(date)
+        guard age >= -5 else { return nil }
+        let output = DateFormatter()
+        output.locale = Locale.current
+        output.dateFormat = age < 86400 ? "HH:mm" : "MM/dd"
+        return output.string(from: date)
     }
 
     private func formatGeneratedAt(_ isoString: String) -> String {
