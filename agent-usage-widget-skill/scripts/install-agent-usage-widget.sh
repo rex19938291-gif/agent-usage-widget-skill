@@ -55,6 +55,16 @@ const TEXT = {
     geminiSignedOut: "Gemini：Antigravity 尚未登入，請在終端機執行一次 agy 完成登入（小工具不會自動開登入頁）",
     geminiLastSuccess: (time) => `Gemini 上次成功讀取：${time}`,
     geminiQuerying: "（背景查詢中）",
+    museTitle: "Muse 可用額度",
+    museManual: (time) => `（手動紀錄 ${time}）`,
+    museReported: (time) => `（Muse 回報 ${time}）`,
+    museButton: (time) => `（按更新讀取 ${time}）`,
+    museStale: "Muse：資料超過 36 小時沒更新。開著 Muse 按小工具的「更新」就會重讀；或看 Muse App 設定→一般→使用量後執行 usage-summary.js --set-muse",
+    museWeek: (left, used, reset) => `1 週 剩 ${left}（已使用 ${used}）${reset}`,
+    museWeekReset: (date) => `${date} 重設`,
+    museWeekPassed: "已過重設日，數字未知",
+    museExtra: (left, used, tokens) => `額外符元 剩 ${left}（已使用 ${used}，剩 ${tokens} 個符元，永不過期）`,
+    museBadFile: (error) => `Muse 資料檔無法使用：${error}`,
     fiveHour: "5 小時",
     oneWeek: "1 週",
     noLimitOnPlan: "此方案無此限制",
@@ -75,6 +85,16 @@ const TEXT = {
     geminiSignedOut: "Gemini: Antigravity is signed out. Run agy once in a terminal to sign in (the widget never opens the sign-in page).",
     geminiLastSuccess: (time) => `Gemini last successful read: ${time}`,
     geminiQuerying: " (querying in background)",
+    museTitle: "Muse quota left",
+    museManual: (time) => ` (manual record ${time})`,
+    museReported: (time) => ` (Muse report ${time})`,
+    museButton: (time) => ` (read on refresh ${time})`,
+    museStale: "Muse: data is over 36 hours old. Keep Muse open and press the widget's refresh button to read it again, or check Muse Settings > General > Usage and run usage-summary.js --set-muse.",
+    museWeek: (left, used, reset) => `1 week ${left} left (${used} used) ${reset}`,
+    museWeekReset: (date) => `resets ${date}`,
+    museWeekPassed: "reset date passed, unknown",
+    museExtra: (left, used, tokens) => `Extra tokens ${left} left (${used} used, ${tokens} tokens left, never expire)`,
+    museBadFile: (error) => `Muse data file unusable: ${error}`,
     fiveHour: "5 hours",
     oneWeek: "1 week",
     noLimitOnPlan: "no such limit on this plan",
@@ -1341,7 +1361,232 @@ function buildText(summary) {
       if (Number.isFinite(last.getTime())) lines.push(T.geminiLastSuccess(`${two(last.getMonth() + 1)}/${two(last.getDate())} ${two(last.getHours())}:${two(last.getMinutes())}`));
     }
   }
+  const m = summary.muse;
+  if (m?.installed) {
+    const when = m.observedAt ? new Date(m.observedAt) : null;
+    const two = value => String(value).padStart(2, "0");
+    const stamp = when && Number.isFinite(when.getTime()) ? `${two(when.getMonth() + 1)}/${two(when.getDate())} ${two(when.getHours())}:${two(when.getMinutes())}` : "";
+    const stampText = m.source === "muse_report" ? T.museReported : (m.source === "muse_button" ? T.museButton : T.museManual);
+    lines.push(T.museTitle + (stamp ? stampText(stamp) : ""));
+    if (m.available) {
+      const passed = !(m.week.resetsAt > nowMs / 1000);
+      // 自動回報有重設時刻就一起寫出（例如 12/17 18:00），只有日期時照舊只寫日期。
+      const resetDate = m.week.resetDate.slice(5).replace("-", "/") + (m.week.resetTime ? ` ${m.week.resetTime}` : "");
+      lines.push(passed
+        ? `${T.oneWeek} ${T.museWeekPassed}`
+        : T.museWeek(formatPercent(m.week.remainingPercent), formatPercent(m.week.usedPercent), T.museWeekReset(resetDate)));
+      lines.push(T.museExtra(formatPercent(m.extra.remainingPercent), formatPercent(m.extra.usedPercent), formatTokenAmount(m.extra.remainingTokens)));
+      if (m.stale) lines.push(T.museStale);
+    } else {
+      lines.push(T.museBadFile(m.error || "unknown"));
+    }
+  }
   return lines.join("\n");
+}
+
+// ===== Meta Muse 額度（資料檔：手動抄寫或 Muse 自動回報）=====
+// Muse App 的用量只顯示在 App 畫面（設定→一般→使用量）。本機找不到可安全讀取的用量檔：
+// 偏好設定與公開設定只有功能開關，App 網路快取含登入資料，依規定不讀、不攔截、不呼叫私有介面。
+// 所以由人看畫面後用 --set-muse 寫入本機資料檔，小工具只讀這個檔；資料超過 36 小時標示過舊（Muse 每天自動回報一次，時間前後差幾小時也不會誤報），
+// 週額度的重設時間一到就顯示未知（不假設回滿）：自動回報有完整重設時刻就用該時刻，手動只有日期就從當天 0:00 起。
+// 標題依資料檔 source 標「Muse 回報」「按更新讀取」或「手動紀錄」。沒有這個檔就整段不顯示。
+// 2026-12-11 起多一個來源：使用者按小工具「更新」時，小工具用 macOS 輔助使用讀 Muse 設定頁（只取用量那幾行字），
+// 交給本檔 --set-muse-ax 檢查後寫入。背景 60 秒重整從不讀 Muse。
+const MUSE_DATA = path.join(INSTALL_DIR, "muse-usage.json");
+const MUSE_STALE_MS = 36 * 60 * 60 * 1000;
+
+function parseTokenAmount(text) {
+  const raw = String(text || "").replace(/[,\s，個符元]/g, "");
+  const match = raw.match(/^(\d+(?:\.\d+)?)(億|萬|[kKmMbB])?$/);
+  if (!match) return null;
+  const unit = { "億": 1e8, "萬": 1e4, k: 1e3, K: 1e3, m: 1e6, M: 1e6, b: 1e9, B: 1e9 }[match[2]] || 1;
+  const value = Math.round(Number(match[1]) * unit);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function formatTokenAmount(value) {
+  if (!Number.isFinite(value)) return "n/a";
+  if (LANG === "en") {
+    if (value >= 1e9) return `${+(value / 1e9).toFixed(1)}B`;
+    if (value >= 1e6) return `${+(value / 1e6).toFixed(1)}M`;
+    return String(value);
+  }
+  if (value >= 1e8) return `${+(value / 1e8).toFixed(1)}億`;
+  if (value >= 1e4) return `${+(value / 1e4).toFixed(1)}萬`;
+  return String(value);
+}
+
+// 手動抄寫的重設日只有日期（畫面寫「12月17日重設」、沒有時刻），保守地從當地當天 0:00 起就視為已重設。
+function museResetEpoch(dateText) {
+  const match = String(dateText || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 0, 0, 0);
+  return Number.isFinite(date.getTime()) ? Math.floor(date.getTime() / 1000) : null;
+}
+
+// Muse 自動回報（inbox 取單程式寫入）另存 weekResetAt，格式固定「YYYY-MM-DD HH:MM +08:00」（台北時間）。
+// 日期要與 weekResetDate 相同、時刻要真的存在，否則回 null，由呼叫端退回只看日期的判斷。
+function museResetAtEpoch(text, dateText) {
+  const match = String(text || "").match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) \+08:00$/);
+  if (!match || `${match[1]}-${match[2]}-${match[3]}` !== dateText) return null;
+  const [year, month, day, hour, minute] = match.slice(1).map(Number);
+  if (hour > 23 || minute > 59) return null;
+  const ms = Date.UTC(year, month - 1, day, hour - 8, minute, 0);
+  const check = new Date(ms + 8 * 3600000);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  return { epoch: Math.floor(ms / 1000), time: `${match[4]}:${match[5]}` };
+}
+
+// 來源只認固定字串；其他（含 --set-muse 寫的、舊檔沒有 source）一律當手動。
+const MUSE_REPORT_SOURCE = "Muse 自動回報（report_usage）";
+const MUSE_BUTTON_SOURCE = "Muse 設定頁（按更新讀取）";
+
+function validPercent(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+function summarizeMuse() {
+  let data;
+  try { data = JSON.parse(fs.readFileSync(MUSE_DATA, "utf8")); }
+  catch (error) {
+    if (error?.code === "ENOENT") return { installed: false };
+    return { installed: true, available: false, error: "muse_bad_file" };
+  }
+  const observedMs = Date.parse(data?.observedAt || "");
+  const age = nowMs - observedMs;
+  const reported = data?.source === MUSE_REPORT_SOURCE;
+  const button = data?.source === MUSE_BUTTON_SOURCE;
+  const exactReset = (reported || button) ? museResetAtEpoch(data?.weekResetAt, data?.weekResetDate) : null;
+  const dateReset = museResetEpoch(data?.weekResetDate);
+  const resetsAt = dateReset && (exactReset ? exactReset.epoch : dateReset);
+  if (!Number.isFinite(observedMs) || age < -5000 || !validPercent(data?.weekUsedPercent) || !resetsAt
+      || !validPercent(data?.extraUsedPercent) || !(Number.isFinite(data?.extraRemainingTokens) && data.extraRemainingTokens >= 0)) {
+    return { installed: true, available: false, observedAt: data?.observedAt || null, error: "muse_bad_file" };
+  }
+  return {
+    installed: true,
+    available: true,
+    source: reported ? "muse_report" : (button ? "muse_button" : "manual_file"),
+    observedAt: new Date(observedMs).toISOString(),
+    stale: age > MUSE_STALE_MS,
+    plan: typeof data.plan === "string" ? data.plan.slice(0, 40) : null,
+    week: { usedPercent: data.weekUsedPercent, remainingPercent: 100 - data.weekUsedPercent, resetsAt, resetDate: data.weekResetDate, resetTime: exactReset ? exactReset.time : null },
+    extra: { usedPercent: data.extraUsedPercent, remainingPercent: 100 - data.extraUsedPercent, remainingTokens: data.extraRemainingTokens, expires: "never" },
+  };
+}
+
+// usage-summary.js --set-muse --week-used=1 --reset=2026-12-17 --extra-used=0 --extra-left=30億 [--observed=2026-12-10T17:55:00+08:00] [--plan=免費方案]
+function setMuseMain() {
+  const arg = (name) => { const hit = process.argv.find(item => item.startsWith(`--${name}=`)); return hit ? hit.slice(name.length + 3) : undefined; };
+  const fail = (message) => { console.error(message); process.exit(2); };
+  const weekUsed = Number(arg("week-used"));
+  const extraUsed = Number(arg("extra-used"));
+  const reset = arg("reset");
+  const extraLeft = parseTokenAmount(arg("extra-left"));
+  const observedText = arg("observed");
+  const observedMs = observedText ? Date.parse(observedText) : Date.now();
+  if (!validPercent(weekUsed)) fail("--week-used 要 0 到 100 的數字（畫面上「已使用」的百分比）");
+  if (!validPercent(extraUsed)) fail("--extra-used 要 0 到 100 的數字");
+  if (!museResetEpoch(reset)) fail("--reset 要寫成 YYYY-MM-DD，例如 2026-12-17");
+  if (extraLeft === null) fail("--extra-left 要寫剩餘符元數，例如 30億 或 3000000000");
+  if (!Number.isFinite(observedMs) || observedMs > Date.now() + 5000) fail("--observed 時間無效或在未來");
+  const record = {
+    observedAt: new Date(observedMs).toISOString(),
+    plan: arg("plan") || "免費方案",
+    weekUsedPercent: weekUsed,
+    weekResetDate: reset,
+    extraUsedPercent: extraUsed,
+    extraRemainingTokens: extraLeft,
+    source: "Muse App 設定→一般→使用量（手動抄寫）",
+  };
+  const temp = `${MUSE_DATA}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(temp, MUSE_DATA);
+  process.stdout.write(`已寫入 ${MUSE_DATA}\n`);
+}
+
+// ===== 按「更新」時讀 Muse 設定頁 =====
+// 小工具（main.swift）只在使用者按「更新」時，用輔助使用讀 Muse「設定→一般」對話框，
+// 而且只留下符合下列格式的字（方案名稱、重設日、已使用％、額外符元），依畫面順序經 stdin 交來：
+//   {"texts":["免費方案","每週上限會於 12月17日重設","已使用 7%","額外符元","已使用 0%（剩餘 30 億個符元）"]}
+// 這裡再按「重設那行之後的第一個已使用＝週額度；額外符元之後的第一個已使用＝額外」嚴格解析，
+// 順序、格式、範圍有任何不對就不寫檔（保留舊資料），回 {"ok":false,"error":...}。讀不到永遠不當成 0%。
+const MUSE_AX_RESET = /^每週上限會於\s?(\d{1,2})月(\d{1,2})日重設$/;
+const MUSE_AX_WEEK = /^已使用\s?(\d{1,3})%$/;
+const MUSE_AX_EXTRA_LABEL = /^額外符元$/;
+const MUSE_AX_EXTRA = /^已使用\s?(\d{1,3})%（剩餘\s?([\d,.]+\s?(?:億|萬)?)\s?個符元）$/;
+const MUSE_AX_PLAN = /^[^\s]{1,16}方案$/;
+
+function two(value) { return String(value).padStart(2, "0"); }
+
+// 設定頁只寫「12月17日」沒有年份：在「昨天到 8 天後」之間找唯一合理的年份（跨年時自動用明年）。
+function museAxResetDate(month, day, at) {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const today = new Date(at.getFullYear(), at.getMonth(), at.getDate());
+  for (const year of [at.getFullYear() - 1, at.getFullYear(), at.getFullYear() + 1]) {
+    const date = new Date(year, month - 1, day);
+    if (date.getMonth() !== month - 1 || date.getDate() !== day) continue;
+    const days = Math.round((date - today) / 86400000);
+    if (days >= -1 && days <= 8) return `${year}-${two(month)}-${two(day)}`;
+  }
+  return null;
+}
+
+function parseMuseSettingsTexts(texts, { at = new Date(), previous = null } = {}) {
+  if (!Array.isArray(texts) || texts.length === 0) return { ok: false, error: "not_found" };
+  if (texts.length > 20 || texts.some(item => typeof item !== "string" || item.length > 60)) return { ok: false, error: "bad_value" };
+  const resetIndexes = texts.map((t, i) => MUSE_AX_RESET.test(t) ? i : -1).filter(i => i >= 0);
+  if (resetIndexes.length !== 1) return { ok: false, error: "not_found" };
+  const r = resetIndexes[0];
+  const weekIndex = texts.findIndex((t, i) => i > r && MUSE_AX_WEEK.test(t));
+  const labelIndex = texts.findIndex((t, i) => i > weekIndex && MUSE_AX_EXTRA_LABEL.test(t));
+  const extraIndex = texts.findIndex((t, i) => i > labelIndex && MUSE_AX_EXTRA.test(t));
+  // 週額度那行要緊接在重設那行後面（中間只容許沒被保留的字），額外符元同理。
+  if (weekIndex !== r + 1 || labelIndex < 0 || extraIndex !== labelIndex + 1) return { ok: false, error: "not_found" };
+  const [, month, day] = texts[r].match(MUSE_AX_RESET).map(Number);
+  const weekUsed = Number(texts[weekIndex].match(MUSE_AX_WEEK)[1]);
+  const extraMatch = texts[extraIndex].match(MUSE_AX_EXTRA);
+  const extraUsed = Number(extraMatch[1]);
+  const extraLeft = parseTokenAmount(extraMatch[2]);
+  const resetDate = museAxResetDate(month, day, at);
+  if (!validPercent(weekUsed) || !validPercent(extraUsed) || extraLeft === null || extraLeft > 1e12 || !resetDate) {
+    return { ok: false, error: "bad_value" };
+  }
+  const planText = texts.slice(0, r).reverse().find(t => MUSE_AX_PLAN.test(t));
+  const record = {
+    observedAt: at.toISOString(),
+    plan: planText || (typeof previous?.plan === "string" ? previous.plan.slice(0, 40) : "未知方案"),
+    weekUsedPercent: weekUsed,
+    weekResetDate: resetDate,
+    extraUsedPercent: extraUsed,
+    extraRemainingTokens: extraLeft,
+    source: MUSE_BUTTON_SOURCE,
+  };
+  // 設定頁只有日期。舊紀錄（Muse 回報或上次讀取）同一個重設日有完整時刻就沿用，否則只存日期。
+  if (previous && previous.weekResetDate === resetDate && museResetAtEpoch(previous.weekResetAt, resetDate)) {
+    record.weekResetAt = previous.weekResetAt;
+  }
+  return { ok: true, record };
+}
+
+// usage-summary.js --set-muse-ax  < {"texts":[...]}
+// 結束碼：0 已寫入；3 格式或數值不對（沒寫）；2 輸入壞掉或寫入失敗（沒寫）。stdout 一律一行 JSON，不含輸入的字。
+function setMuseAxMain() {
+  const done = (code, body) => { process.stdout.write(`${JSON.stringify(body)}\n`); process.exit(code); };
+  let input;
+  try { input = JSON.parse(fs.readFileSync(0, "utf8").slice(0, 8192)); }
+  catch { return done(2, { ok: false, error: "bad_input" }); }
+  let previous = null;
+  try { previous = JSON.parse(fs.readFileSync(MUSE_DATA, "utf8")); } catch { previous = null; }
+  const result = parseMuseSettingsTexts(input?.texts, { at: new Date(), previous });
+  if (!result.ok) return done(3, result);
+  try {
+    const temp = `${MUSE_DATA}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(result.record, null, 2)}\n`, { mode: 0o600 });
+    fs.chmodSync(temp, 0o600);
+    fs.renameSync(temp, MUSE_DATA);
+  } catch { return done(2, { ok: false, error: "write_failed" }); }
+  return done(0, { ok: true, weekResetDate: result.record.weekResetDate });
 }
 
 // ===== Gemini（Antigravity）額度 =====
@@ -1724,6 +1969,8 @@ async function geminiWorkerMain() {
 
 async function main() {
   if (process.argv.includes("--gemini-worker")) return geminiWorkerMain();
+  if (process.argv.includes("--set-muse-ax")) return setMuseAxMain();
+  if (process.argv.includes("--set-muse")) return setMuseMain();
   const [claude, codex, gemini] = await Promise.all([summarizeClaude(), summarizeCodex(), summarizeGemini()]);
   const summary = enforceFreshUsage({
     generatedAt: new Date().toISOString(),
@@ -1734,6 +1981,7 @@ async function main() {
     claude,
     codex,
     gemini,
+    muse: summarizeMuse(),
   });
 
   if (process.argv.includes("--text")) {
@@ -1743,10 +1991,15 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error?.message || String(error));
-  process.exit(1);
-});
+// 測試用：被 require 時只匯出解析函式，不執行主程式。
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error?.message || String(error));
+    process.exit(1);
+  });
+} else {
+  module.exports = { parseMuseSettingsTexts, museAxResetDate, MUSE_BUTTON_SOURCE, geminiRefreshReason, parseAgyUsage, buildGeminiView };
+}
 NODE
 
 chmod 700 "$INSTALL_DIR/scripts/usage-summary.js"
@@ -1889,8 +2142,14 @@ PLIST
 # usage-summary.js at runtime, so nothing needs interpolating here.
 cat > "$INSTALL_DIR/Sources/AgentUsageWidget/main.swift" <<'SWIFT'
 import AppKit
+import ApplicationServices
 
-struct UsageSummary: Decodable { let generatedAt: String; let claude: ClaudeSummary; let codex: CodexSummary; let gemini: GeminiSummary? }
+struct UsageSummary: Decodable { let generatedAt: String; let claude: ClaudeSummary; let codex: CodexSummary; let gemini: GeminiSummary?; let muse: MuseSummary? }
+// Meta Muse：數字來自資料檔（手動 usage-summary.js --set-muse、Muse 自動回報經取單程式寫入、或按「更新」時讀 Muse 設定頁；source 分別是 manual_file／muse_report／muse_button）。
+// 沒有資料檔時 installed 為 false，整塊不顯示；百分比照面板慣例顯示「剩下多少」。
+struct MuseSummary: Decodable { let installed: Bool?; let available: Bool?; let source: String?; let observedAt: String?; let stale: Bool?; let week: MuseLimit?; let extra: MuseExtra?; let error: String? }
+struct MuseLimit: Decodable { let usedPercent: Double?; let remainingPercent: Double?; let resetsAt: Double? }
+struct MuseExtra: Decodable { let usedPercent: Double?; let remainingPercent: Double?; let remainingTokens: Double? }
 // Gemini（Antigravity）：只有本機找得到 agy 時 installed 才是 true；舊版腳本沒有這個鍵就整塊不顯示。
 struct GeminiSummary: Decodable { let installed: Bool?; let available: Bool?; let observedAt: String?; let fiveHour: GeminiLimit?; let week: GeminiLimit?; let attemptState: String?; let refresh: String?; let error: String?; let lastError: String?; let signedOut: Bool? }
 struct GeminiLimit: Decodable { let remainingPercent: Double?; let resetsAt: Double? }
@@ -1959,6 +2218,19 @@ struct Strings {
     // 讀不到新數字時：未登入就直說，否則標出上次成功的時間，不一直停在「查詢中」。
     let geminiSignedOut: String
     let geminiLast: (String) -> String
+    // Muse：手動紀錄的時間、超過 36 小時的過舊標示、額外符元列名稱與剩餘量。
+    let museTitle: String
+    let museExtra: String
+    let museManual: (String) -> String
+    let museReported: (String) -> String
+    let museOld: (String) -> String
+    // 按「更新」讀 Muse 設定頁：成功標「讀取 HH:mm」；失敗時標題右側一句短原因，右鍵選單有完整說明。
+    let museRead: (String) -> String
+    let museNotes: [String: String]
+    let museNoteDetails: [String: String]
+    let museOpenAccessibility: String
+    let tokensLeft: (String) -> String
+    let tokenAmount: (Double) -> String
     let fiveHour: String
     let oneWeek: String
     // Reset times inside the next day read as "in 4h"; anything later as a date.
@@ -1993,6 +2265,34 @@ struct Strings {
         geminiQuerying: "查詢中",
         geminiSignedOut: "未登入",
         geminiLast: { "上次 \($0)" },
+        museTitle: "Muse",
+        museExtra: "額外",
+        museManual: { "手動 \($0)" },
+        museReported: { "Muse 回報 \($0)" },
+        museOld: { "過舊 \($0)" },
+        museRead: { "讀取 \($0)" },
+        museNotes: [
+            "noPermission": "需輔助使用權限", "notRunning": "Muse 開不起來", "noWindow": "Muse 視窗沒出來",
+            "otherDialog": "Muse 有對話框", "notFound": "讀不到用量", "badValue": "數值不合理",
+            "writeFailed": "存檔失敗", "notClosed": "設定頁沒關上",
+        ],
+        museNoteDetails: [
+            "noPermission": "Muse：小工具還沒有「輔助使用」權限，讀不到 Muse 設定頁。請到 系統設定 > 隱私權與安全性 > 輔助使用 打開 AgentUsageWidget。畫面上是上次的數字。",
+            "notRunning": "Muse：Muse 沒開，小工具試著在背景開啟但沒成功（可能沒安裝），這次沒有讀。畫面上是上次的數字。",
+            "noWindow": "Muse：小工具在背景叫 Muse 視窗，但 10 秒內沒出來，這次沒有讀，已還原原本狀態。畫面上是上次的數字。",
+            "otherDialog": "Muse：Muse 畫面上開著別的對話框或設定分頁，為了不打擾就沒有讀。關掉後再按一次更新。",
+            "notFound": "Muse：設定頁裡找不到用量那幾行（Muse 可能停在登入或歡迎頁，或還沒載入完），這次沒有更新。畫面上是上次的數字。",
+            "badValue": "Muse：讀到的用量格式或數字不合理，沒有採用。畫面上是上次的數字。",
+            "writeFailed": "Muse：讀到了，但存檔失敗。畫面上是上次的數字。",
+            "notClosed": "Muse：用量已更新，但小工具開的設定頁沒能自動關上，請在 Muse 按 Esc 關掉。",
+        ],
+        museOpenAccessibility: "開啟輔助使用設定…",
+        tokensLeft: { "剩\($0)" },
+        tokenAmount: { value in
+            if value >= 1e8 { let n = value / 1e8; return (n >= 100 || n == n.rounded() ? String(format: "%.0f", n) : String(format: "%.1f", n)) + "億" }
+            if value >= 1e4 { return String(format: "%.0f", value / 1e4) + "萬" }
+            return String(format: "%.0f", value)
+        },
         fiveHour: "5 小時",
         oneWeek: "1 週",
         minutesLater: { "\($0) 分後" },
@@ -2026,6 +2326,35 @@ struct Strings {
         geminiQuerying: "querying",
         geminiSignedOut: "signed out",
         geminiLast: { "last \($0)" },
+        museTitle: "Muse",
+        museExtra: "Extra",
+        museManual: { "manual \($0)" },
+        museReported: { "Muse report \($0)" },
+        museOld: { "old \($0)" },
+        museRead: { "read \($0)" },
+        museNotes: [
+            "noPermission": "needs Accessibility", "notRunning": "Muse won't open", "noWindow": "no Muse window",
+            "otherDialog": "Muse dialog open", "notFound": "usage not found", "badValue": "odd values",
+            "writeFailed": "save failed", "notClosed": "settings left open",
+        ],
+        museNoteDetails: [
+            "noPermission": "Muse: the widget has no Accessibility permission, so it cannot read Muse settings. Turn on AgentUsageWidget in System Settings > Privacy & Security > Accessibility. The numbers shown are from the last read.",
+            "notRunning": "Muse: Muse was not running and the widget could not open it in the background (maybe not installed), nothing was read. The numbers shown are from the last read.",
+            "noWindow": "Muse: the widget asked Muse for a window in the background, but none appeared within 10 seconds. Nothing was read and Muse was put back as it was. The numbers shown are from the last read.",
+            "otherDialog": "Muse: another Muse dialog or settings tab is open, so the widget left it alone. Close it and refresh again.",
+            "notFound": "Muse: the usage lines were not found in Muse settings (Muse may be on its sign-in or welcome screen, or still loading), nothing was updated. The numbers shown are from the last read.",
+            "badValue": "Muse: the usage text looked wrong, so it was not used. The numbers shown are from the last read.",
+            "writeFailed": "Muse: read the usage but could not save it. The numbers shown are from the last read.",
+            "notClosed": "Muse: usage updated, but the settings page the widget opened did not close. Press Esc in Muse.",
+        ],
+        museOpenAccessibility: "Open Accessibility settings…",
+        tokensLeft: { "\($0) left" },
+        tokenAmount: { value in
+            if value >= 1e9 { let n = value / 1e9; return (n >= 100 || n == n.rounded() ? String(format: "%.0f", n) : String(format: "%.1f", n)) + "B" }
+            if value >= 1e6 { return String(format: "%.0f", value / 1e6) + "M" }
+            if value >= 1e3 { return String(format: "%.0f", value / 1e3) + "K" }
+            return String(format: "%.0f", value)
+        },
         fiveHour: "5 hours",
         oneWeek: "1 week",
         minutesLater: { "in \($0)m" },
@@ -2099,16 +2428,16 @@ private enum Metrics {
     // Codex title carries an optional inline suffix ("· stale", "· recorded 23:59").
     static let titleWidth: CGFloat = width - 2 * padding - statusMaxWidth - iconSize - pt(6)
     static let nameWidth: CGFloat = pt(120)
-    static let metaWidth: CGFloat = fit(both.flatMap { [$0.dataTime("23:59"), $0.staleData, $0.geminiQuerying, $0.geminiSignedOut, $0.geminiLast("23:59"), $0.geminiLast("12/31")] }, Fonts.meta)
+    static let metaWidth: CGFloat = fit(both.flatMap { [$0.dataTime("23:59"), $0.staleData, $0.geminiQuerying, $0.geminiSignedOut, $0.geminiLast("23:59"), $0.geminiLast("12/31"), $0.museManual("23:59"), $0.museManual("12/31"), $0.museReported("23:59"), $0.museReported("12/31"), $0.museOld("12/31"), $0.museRead("23:59"), $0.museRead("12/31")] + Array($0.museNotes.values) }, Fonts.meta)
 
     // Row columns, left to right.
     static let labelX: CGFloat = padding
-    static let labelWidth: CGFloat = max(pt(44), fit(both.flatMap { [$0.fiveHour, $0.oneWeek] } + ["Sonnet"], Fonts.rowLabel))
+    static let labelWidth: CGFloat = max(pt(44), fit(both.flatMap { [$0.fiveHour, $0.oneWeek, $0.museExtra] } + ["Sonnet"], Fonts.rowLabel))
     static let barX: CGFloat = labelX + labelWidth + pt(4)
     static let barHeight: CGFloat = pt(4)
     static let percentWidth: CGFloat = fit(["100%"], Fonts.percent)
     static let percentX: CGFloat = width - padding - percentWidth
-    static let resetWidth: CGFloat = fit(both.flatMap { [$0.minutesLater(59), $0.hoursLater(23)] } + ["12/31"], Fonts.reset)
+    static let resetWidth: CGFloat = fit(both.flatMap { [$0.minutesLater(59), $0.hoursLater(23), $0.tokensLeft($0.tokenAmount(99.9e8))] } + ["12/31"], Fonts.reset)
     static let resetX: CGFloat = percentX - pt(4) - resetWidth
     static let barWidth: CGFloat = resetX - pt(6) - barX
 
@@ -2126,8 +2455,15 @@ private enum Metrics {
     static var geminiDividerTop: CGFloat { claudeBottom + sectionGap }
     static var geminiTitleTop: CGFloat { geminiDividerTop + 1 + sectionGap }
     static var geminiRowsTop: CGFloat { geminiTitleTop + titleHeight + titleGap }
-    static var height: CGFloat { (geminiVisible ? geminiRowsTop + rowPitch + rowHeight : claudeBottom) + topPadding }
-    static var lastRowIndex: Int { geminiVisible ? 6 : 4 }
+    static var geminiBottom: CGFloat { geminiVisible ? geminiRowsTop + rowPitch + rowHeight : claudeBottom }
+    // Muse 區塊（分隔線、標題、1 週與額外符元兩行）只在有手動資料檔時接在最下面。
+    static var museVisible: Bool = false
+    static var museDividerTop: CGFloat { geminiBottom + sectionGap }
+    static var museTitleTop: CGFloat { museDividerTop + 1 + sectionGap }
+    static var museRowsTop: CGFloat { museTitleTop + titleHeight + titleGap }
+    static var museBlockHeight: CGFloat { museRowsTop + rowPitch + rowHeight - geminiBottom }
+    static var height: CGFloat { (museVisible ? museRowsTop + rowPitch + rowHeight : geminiBottom) + topPadding }
+    static var lastRowIndex: Int { museVisible ? 8 : (geminiVisible ? 6 : 4) }
 
     // AppKit's origin is bottom-left; the grid above is written top-down.
     static func flip(_ top: CGFloat, _ height: CGFloat) -> CGFloat { self.height - top - height }
@@ -2136,13 +2472,16 @@ private enum Metrics {
     static var claudeTitleY: CGFloat { flip(claudeTitleTop, titleHeight) }
     static var geminiDividerY: CGFloat { flip(geminiDividerTop, 1) }
     static var geminiTitleY: CGFloat { flip(geminiTitleTop, titleHeight) }
+    static var museDividerY: CGFloat { flip(museDividerTop, 1) }
+    static var museTitleY: CGFloat { flip(museTitleTop, titleHeight) }
     // Index 0 is the Codex 5-hour row, 1 the Codex weekly row, 2...4 the Claude rows, 5 and 6
     // the Gemini 5-hour and weekly rows. With a single Codex row the weekly row takes the first slot (the hidden
     // 5-hour row shares it).
     static func rowY(_ index: Int) -> CGFloat {
         let top = index < 2
             ? codexRowsTop + CGFloat(codexRowCount == 2 ? index : 0) * rowPitch
-            : (index >= 5 ? geminiRowsTop + CGFloat(index - 5) * rowPitch : claudeRowsTop + CGFloat(index - 2) * rowPitch)
+            : (index >= 7 ? museRowsTop + CGFloat(index - 7) * rowPitch
+               : (index >= 5 ? geminiRowsTop + CGFloat(index - 5) * rowPitch : claudeRowsTop + CGFloat(index - 2) * rowPitch))
         return flip(top, rowHeight)
     }
 }
@@ -2505,6 +2844,296 @@ private enum SkillInstaller {
     }
 }
 
+// MARK: - 按「更新」時讀 Muse 設定頁（輔助使用）
+//
+// 只在使用者按「更新」（或右鍵「立即刷新」）時執行；背景 60 秒重整從不呼叫。
+// Muse 沒開、視窗關了、全部縮到 Dock 或 App 隱藏時，先在背景（不搶前景）把視窗叫出來再讀；
+// 讀完（含失敗、逾時）一律還原：自己開的視窗按關閉鈕關掉、放出來的縮回去、隱藏的藏回去、前景換回來，不結束 App。
+// 只存取 com.meta.endo；只按兩個東西：選單「Muse > 設定」、設定清單裡標題剛好是「一般」的按鈕，
+// 讀完用 Esc（只送給 Muse）關掉自己開的設定頁。使用者原本就開著的設定頁不關、不切分頁。
+// 只讀 AXApplicationDialog（設定對話框）裡的字，聊天區不在對話框內所以不會讀到；
+// 而且只保留下面幾種格式的字交給 usage-summary.js --set-muse-ax 檢查，其他字不留、不記錄、不輸出。
+enum MuseAX {
+    static let bundleID = "com.meta.endo"
+    static let accessibilitySettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+    // 結果代碼（面板顯示與 --check-muse-ax 共用）。
+    enum Outcome: Equatable {
+        case read([String], closedOk: Bool)
+        case noPermission, notRunning, noWindow, otherDialog, notFound
+    }
+
+    private static let patterns: [NSRegularExpression] = [
+        #"^[^\s]{1,16}方案$"#,
+        #"^每週上限會於\s?\d{1,2}月\d{1,2}日重設$"#,
+        #"^已使用\s?\d{1,3}%$"#,
+        #"^額外符元$"#,
+        #"^已使用\s?\d{1,3}%（剩餘\s?[\d,.]+\s?(億|萬)?\s?個符元）$"#,
+    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let marker = try! NSRegularExpression(pattern: #"^每週上限會於\s?\d{1,2}月\d{1,2}日重設$"#)
+
+    static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+    static func keep(_ text: String) -> Bool { text.count <= 60 && patterns.contains { matches($0, text) } }
+    static func isMarker(_ text: String) -> Bool { matches(marker, text) }
+
+    // 純函式（可測）：每個對話框依畫面順序的字 → 只有「剛好一個對話框、裡面剛好一行重設字」才回傳過濾後的字。
+    static func pickSettingsTexts(_ dialogs: [[String]]) -> [String]? {
+        let hits = dialogs.filter { $0.filter(isMarker).count == 1 }
+        guard hits.count == 1, dialogs.filter({ $0.contains(where: isMarker) }).count == 1 else { return nil }
+        let kept = hits[0].filter(keep)
+        return kept.count <= 20 ? kept : nil
+    }
+
+    // MARK: AX helpers
+    private static func attr(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+    private static func children(_ element: AXUIElement) -> [AXUIElement] { (attr(element, kAXChildrenAttribute) as? [AXUIElement]) ?? [] }
+    private static func string(_ element: AXUIElement, _ name: String) -> String { (attr(element, name) as? String) ?? "" }
+
+    // 視窗裡所有設定對話框（AXApplicationDialog），不往對話框外的聊天內容收字。
+    private static func dialogs(_ app: AXUIElement) -> [AXUIElement] {
+        var found: [AXUIElement] = []
+        var visited = 0
+        func walk(_ element: AXUIElement, _ depth: Int) {
+            visited += 1
+            guard visited <= 8000, depth <= 60 else { return }
+            if string(element, kAXSubroleAttribute) == "AXApplicationDialog" { found.append(element); return }
+            for child in children(element) { walk(child, depth + 1) }
+        }
+        for window in (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] { walk(window, 0) }
+        return found
+    }
+    // 對話框裡的字（AXValue），依畫面順序。只在記憶體裡，呼叫端立刻過濾。
+    private static func texts(_ dialog: AXUIElement) -> [String] {
+        var out: [String] = []
+        var visited = 0
+        func walk(_ element: AXUIElement, _ depth: Int) {
+            visited += 1
+            guard visited <= 3000, depth <= 40 else { return }
+            if string(element, kAXRoleAttribute) == "AXStaticText" { let value = string(element, kAXValueAttribute); if !value.isEmpty { out.append(value) } }
+            for child in children(element) { walk(child, depth + 1) }
+        }
+        walk(dialog, 0)
+        return out
+    }
+    private static func settingsMenuItem(_ app: AXUIElement) -> AXUIElement? {
+        guard let barValue = attr(app, kAXMenuBarAttribute) else { return nil }
+        let bar = barValue as! AXUIElement
+        let items = children(bar)
+        // 第 0 個是蘋果選單，第 1 個是 App 選單（標題 Muse）。
+        guard items.count > 1, string(items[1], kAXTitleAttribute) == "Muse" else { return nil }
+        for menu in children(items[1]) {
+            for item in children(menu) where ["設定", "設定…", "設定⋯", "Settings", "Settings…"].contains(string(item, kAXTitleAttribute)) {
+                return item
+            }
+        }
+        return nil
+    }
+    private static func press(_ element: AXUIElement) -> Bool {
+        AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+    private static func sendEscape(_ pid: pid_t) {
+        let source = CGEventSource(stateID: .privateState)
+        for down in [true, false] { CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: down)?.postToPid(pid) }
+    }
+
+    static func isTrusted(prompt: Bool) -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+    }
+
+    // 純函式（可測）：依按下更新當時的 Muse 狀態，決定要怎麼在背景把視窗叫出來。
+    struct Prep: Equatable { var launch = false, unhide = false, unminimizeFirst = false, reopen = false }
+    static func plan(running: Bool, hidden: Bool, windows: Int, minimized: Int) -> Prep {
+        var p = Prep()
+        if !running { p.launch = true; return p }      // App 沒開：背景開啟（不搶前景），開出來的視窗都是自己的
+        if hidden { p.unhide = true }                    // 隱藏：先取消隱藏，讀完再藏回去
+        if windows == 0 { p.reopen = true }              // 視窗用關閉鈕關了：背景重新開啟喚回主視窗
+        else if minimized >= windows { p.unminimizeFirst = true } // 全部縮到 Dock：放出第一個，讀完再縮回去
+        return p
+    }
+
+    // 呼叫前的狀態與自己做過的動作；不論成功或失敗都靠它還原。
+    private final class Restore {
+        var hide = false
+        var reminimize: AXUIElement?
+        var windowsBefore: [AXUIElement] = []
+        var openedWindows = false
+        var front: NSRunningApplication?
+    }
+
+    private static func axWindows(_ app: AXUIElement) -> [AXUIElement] { (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] }
+    private static func isMinimized(_ window: AXUIElement) -> Bool { (attr(window, kAXMinimizedAttribute) as? Bool) == true }
+    private static func visibleWindows(_ app: AXUIElement) -> [AXUIElement] { axWindows(app).filter { !isMinimized($0) } }
+    private static func isEnabled(_ element: AXUIElement) -> Bool { (attr(element, kAXEnabledAttribute) as? Bool) ?? true }
+
+    // 背景開啟（或對開著的 App 送「重新開啟」叫回主視窗），activates = false 不搶前景；最多等 seconds 秒。
+    private static func openInBackground(seconds: TimeInterval) -> Bool {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+        let done = DispatchSemaphore(value: 0)
+        var ok = false
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in ok = app != nil && error == nil; done.signal() }
+        return done.wait(timeout: .now() + seconds) == .success && ok
+    }
+
+    // 換回原本的前景 App（Muse 自己跑到前面時）。
+    private static func restoreFront(_ front: NSRunningApplication?) {
+        guard let front, front.bundleIdentifier != bundleID, !front.isTerminated else { return }
+        for _ in 0..<4 {
+            if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != bundleID { return }
+            front.activate()
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+
+    // 還原：自己開出來的視窗按關閉鈕關掉、放出來的縮回 Dock、原本隱藏的藏回去、前景換回來。
+    // 原本就開著的視窗不動；App 原本沒開的也不結束。回傳自己開的視窗是否都關掉了。
+    @discardableResult
+    private static func restore(_ r: Restore, _ running: NSRunningApplication?, _ app: AXUIElement?) -> Bool {
+        var allClosed = true
+        if let app, r.openedWindows {
+            for _ in 0..<3 {
+                let mine = axWindows(app).filter { w in !r.windowsBefore.contains { CFEqual($0, w) } }
+                if mine.isEmpty { break }
+                allClosed = false
+                for window in mine {
+                    if let button = attr(window, kAXCloseButtonAttribute) { _ = press(button as! AXUIElement) }
+                }
+                for _ in 0..<6 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if axWindows(app).allSatisfy({ w in r.windowsBefore.contains { CFEqual($0, w) } }) { allClosed = true; break }
+                }
+                if allClosed { break }
+            }
+        }
+        if let window = r.reminimize { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) }
+        if r.hide, let running, !running.isTerminated { running.hide() }
+        restoreFront(r.front)
+        return allClosed
+    }
+
+    // 在背景執行緒呼叫。叫出視窗最多約 10 秒，讀設定頁最多約 8 秒，關頁與還原約 3 秒。
+    static func read(promptForPermission: Bool) -> Outcome {
+        guard isTrusted(prompt: promptForPermission) else { return .noPermission }
+        let r = Restore()
+        r.front = NSWorkspace.shared.frontmostApplication
+        var running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: { !$0.isTerminated })
+        var app = running.map { AXUIElementCreateApplication($0.processIdentifier) }
+        if let app { AXUIElementSetMessagingTimeout(app, 2.0) }
+        let before = app.map(axWindows) ?? []
+        let prep = plan(running: running != nil, hidden: running?.isHidden == true,
+                        windows: before.count, minimized: before.filter(isMinimized).count)
+        r.windowsBefore = before
+        let readyDeadline = Date().addingTimeInterval(10)
+
+        // 1. 在背景把視窗叫出來。
+        if prep.launch {
+            r.openedWindows = true
+            guard openInBackground(seconds: 10) else { restoreFront(r.front); return .notRunning }
+            while running == nil, Date() < readyDeadline {
+                running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: { !$0.isTerminated })
+                if running == nil { Thread.sleep(forTimeInterval: 0.25) }
+            }
+            guard let launched = running else { restoreFront(r.front); return .notRunning }
+            app = AXUIElementCreateApplication(launched.processIdentifier)
+            AXUIElementSetMessagingTimeout(app!, 2.0)
+        }
+        guard let running, let app else { return .notRunning }
+        if prep.unhide { r.hide = true; running.unhide() }
+        if prep.unminimizeFirst, let first = before.first {
+            r.reminimize = first
+            AXUIElementSetAttributeValue(first, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        if prep.reopen {
+            r.openedWindows = true
+            _ = openInBackground(seconds: 3)
+        }
+        // 等到有看得到的視窗、而且「Muse > 設定」選單可以按（剛開的 App 選單會晚一點才好）。
+        // 原本就開著對話框（例如設定頁）時選單可能是灰的，這時直接往下讀，不等選單。
+        // Muse 16.0 實測：視窗用關閉鈕關掉後，背景開啟叫不回視窗，但按「Muse > 設定」會連主視窗一起開出來
+        // （Muse 會跑到前面，下面立刻換回）。所以自己叫視窗時，2 秒內沒出來就改按「設定」（本來就要按的那一項）。
+        var item: AXUIElement? = nil
+        var ready = false
+        var pressedSettings = false
+        let fallbackAt = Date().addingTimeInterval(2)
+        while Date() < readyDeadline {
+            if !visibleWindows(app).isEmpty {
+                if pressedSettings { ready = true; break }
+                if let found = settingsMenuItem(app), isEnabled(found) { item = found; ready = true; break }
+                if !dialogs(app).isEmpty { ready = true; break }
+            } else if r.openedWindows, !pressedSettings, Date() >= fallbackAt,
+                      let found = settingsMenuItem(app), isEnabled(found), press(found) {
+                item = found
+                pressedSettings = true
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        // 自己叫出來的視窗：前景立刻換回（設定頁之後靠關閉鈕連視窗一起關）。
+        // 原本就開著的視窗：設定頁要靠 Esc 關，而 Muse 在背景時 Esc 關不掉（2026-12-12 實測），所以等關完才換回。
+        if r.openedWindows { restoreFront(r.front) }
+        guard ready else {
+            restore(r, running, app)
+            return visibleWindows(app).isEmpty ? .noWindow : .notFound
+        }
+
+        let outcome = readSettings(app, running, item, fresh: prep != Prep(), alreadyPressed: pressedSettings)
+        let closedMine = restore(r, running, app)
+        // 設定頁開在自己叫出來的視窗裡：視窗關掉，設定頁也跟著關了。
+        if case .read(let picked, let closedOk) = outcome, !closedOk, r.openedWindows, closedMine { return .read(picked, closedOk: true) }
+        return outcome
+    }
+
+    // 視窗已就緒後，照原流程讀設定頁。fresh＝視窗是剛叫出來的，內容可能還沒載入，選單按了沒反應要重試。
+    // alreadyPressed＝叫視窗時已經按過「設定」，畫面上的設定頁是自己開的，直接等它載入。
+    private static func readSettings(_ app: AXUIElement, _ running: NSRunningApplication, _ item: AXUIElement?, fresh: Bool, alreadyPressed: Bool) -> Outcome {
+        // 1. 原本就開著設定頁：直接讀，不關。開著別的對話框：不碰。
+        if !alreadyPressed {
+            let before = dialogs(app)
+            if !before.isEmpty {
+                if let picked = pickSettingsTexts(before.map(texts)) { return .read(picked, closedOk: true) }
+                return .otherDialog
+            }
+        }
+        // 2. 用選單開設定頁（輔助使用動作）。沒反應就在期限內重按（只在畫面上還沒有對話框時）。
+        guard let item, alreadyPressed || press(item) else { return .notFound }
+        var picked: [String]? = nil
+        var pressedGeneral = false
+        var lastPress = Date()
+        let deadline = Date().addingTimeInterval(fresh ? 8 : 4)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            let open = dialogs(app)
+            if let found = pickSettingsTexts(open.map(texts)) { picked = found; break }
+            // 設定頁停在清單時，只按標題剛好是「一般」的那一顆。登入頁、歡迎頁沒有這顆，就不按任何東西。
+            if !pressedGeneral, open.count == 1, string(open[0], kAXTitleAttribute) == "設定",
+               let general = children(open[0]).first(where: { string($0, kAXRoleAttribute) == "AXButton" && string($0, kAXTitleAttribute) == "一般" }) {
+                pressedGeneral = press(general)
+            }
+            if open.isEmpty, Date().timeIntervalSince(lastPress) >= 1.5, let again = settingsMenuItem(app), isEnabled(again) {
+                _ = press(again)
+                lastPress = Date()
+            }
+        }
+        // 3. 關掉自己開的設定頁（Esc 只送給 Muse），最多試兩次。
+        var closed = false
+        for _ in 0..<2 where !closed {
+            if dialogs(app).isEmpty { closed = true; break }
+            sendEscape(running.processIdentifier)
+            for _ in 0..<6 { Thread.sleep(forTimeInterval: 0.25); if dialogs(app).isEmpty { closed = true; break } }
+        }
+        // 讀不到絕不當 0%：交給呼叫端回「讀不到用量」，保留舊數字。
+        guard let picked else { return .notFound }
+        return .read(picked, closedOk: closed)
+    }
+}
+
 final class UsageWidget: NSObject, NSApplicationDelegate {
     private var panel: NSPanel!
     private var visual: ClickThroughView!
@@ -2524,6 +3153,10 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     // Set when the latest read failed and cleared only by the next successful read. While
     // set, re-rendering (a language switch) must not bring back numbers from lastSummary.
     private var lastRefreshFailed = false
+    // 最近一次按「更新」讀 Muse 的結果代碼（nil＝成功）；10 分鐘後不再顯示。只在主執行緒讀寫。
+    private var museNote: (code: String, at: Date)?
+    // 沒權限時系統的「打開系統設定」提示每次啟動只跳一次。
+    private var musePermissionPrompted = false
 
     // Codex heading: name plus an optional inline suffix (stale / recorded time).
     private let titleLabel = makeLabel(Fonts.title, color: .labelColor)
@@ -2534,6 +3167,9 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     private let geminiDivider = NSBox()
     private let geminiTitle = makeLabel(Fonts.title, color: .labelColor)
     private let geminiMeta = makeLabel(Fonts.meta, color: Palette.faint)
+    private let museDivider = NSBox()
+    private let museTitle = makeLabel(Fonts.title, color: .labelColor)
+    private let museMeta = makeLabel(Fonts.meta, color: Palette.faint)
     private let codexFive = QuotaRow()
     private let codexWeek = QuotaRow()
     private let claudeFive = QuotaRow()
@@ -2542,6 +3178,8 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     private let claudeScoped = QuotaRow()
     private let geminiFive = QuotaRow()
     private let geminiWeek = QuotaRow()
+    private let museWeek = QuotaRow()
+    private let museExtra = QuotaRow()
     private let refreshButton = InstantButton()
 
     // Field accessors kept under their long-standing names; the row-toggle check reads them.
@@ -2565,7 +3203,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     private var geminiWeekReset: NSTextField { geminiWeek.reset }
 
     // Grid order: index i of this array sits at Metrics.rowY(i).
-    private var rows: [QuotaRow] { [codexFive, codexWeek, claudeFive, claudeWeek, claudeScoped, geminiFive, geminiWeek] }
+    private var rows: [QuotaRow] { [codexFive, codexWeek, claudeFive, claudeWeek, claudeScoped, geminiFive, geminiWeek, museWeek, museExtra] }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -2648,7 +3286,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
 
         codexFive.add(to: visual, y: Metrics.rowY(0))
         codexWeek.add(to: visual, y: Metrics.rowY(1))
-        for box in [divider, geminiDivider] {
+        for box in [divider, geminiDivider, museDivider] {
             box.boxType = .separator
             visual.addSubview(box)
         }
@@ -2672,6 +3310,16 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         geminiFive.add(to: visual, y: Metrics.rowY(5))
         geminiWeek.add(to: visual, y: Metrics.rowY(6))
         for view in geminiViews { view.isHidden = !Metrics.geminiVisible }
+
+        museDivider.frame = NSRect(x: Metrics.padding, y: Metrics.museDividerY, width: Metrics.width - Metrics.padding * 2, height: 1)
+        museTitle.frame = NSRect(x: Metrics.padding, y: Metrics.museTitleY, width: Metrics.nameWidth, height: Metrics.titleHeight)
+        visual.addSubview(museTitle)
+        museMeta.alignment = .right
+        museMeta.frame = NSRect(x: Metrics.width - Metrics.padding - Metrics.metaWidth, y: Metrics.museTitleY, width: Metrics.metaWidth, height: Metrics.titleHeight)
+        visual.addSubview(museMeta)
+        museWeek.add(to: visual, y: Metrics.rowY(7))
+        museExtra.add(to: visual, y: Metrics.rowY(8))
+        for view in museViews { view.isHidden = !Metrics.museVisible }
 
 
         claudeScopedLabel.stringValue = "Sonnet"
@@ -2700,6 +3348,9 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         claudeWeek.label.stringValue = strings.oneWeek
         geminiFive.label.stringValue = strings.fiveHour
         geminiWeek.label.stringValue = strings.oneWeek
+        museTitle.stringValue = strings.museTitle
+        museWeek.label.stringValue = strings.oneWeek
+        museExtra.label.stringValue = strings.museExtra
         // The Codex title carries a data-age suffix and the status line a timestamp, so both
         // are re-rendered from the last summary rather than reset to their initial text —
         // switching language must not look like the numbers went stale.
@@ -2744,6 +3395,17 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         [geminiDivider, geminiTitle, geminiMeta] + geminiFive.views + geminiWeek.views
     }
 
+    private var museViews: [NSView] {
+        [museDivider, museTitle, museMeta] + museWeek.views + museExtra.views
+    }
+
+    private func setMuseVisible(_ visible: Bool) {
+        for view in museViews { view.isHidden = !visible }
+        guard visible != Metrics.museVisible else { return }
+        Metrics.museVisible = visible
+        relayoutPanel()
+    }
+
     private func setGeminiVisible(_ visible: Bool) {
         for view in geminiViews { view.isHidden = !visible }
         guard visible != Metrics.geminiVisible else { return }
@@ -2767,6 +3429,9 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         geminiDivider.frame.origin.y = Metrics.geminiDividerY
         geminiTitle.frame.origin.y = Metrics.geminiTitleY
         geminiMeta.frame.origin.y = Metrics.geminiTitleY
+        museDivider.frame.origin.y = Metrics.museDividerY
+        museTitle.frame.origin.y = Metrics.museTitleY
+        museMeta.frame.origin.y = Metrics.museTitleY
         layOutStatusRow()
         visual.needsDisplay = true
     }
@@ -2795,9 +3460,11 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     private func renderAllUnknown() {
         let strings = Strings.current
         showCodexFiveHourUnknown()
-        for row in [codexWeek, claudeFive, claudeWeek, claudeScoped, geminiFive, geminiWeek] {
+        for row in [codexWeek, claudeFive, claudeWeek, claudeScoped, geminiFive, geminiWeek, museWeek, museExtra] {
             row.render(remaining: nil, resetText: Placeholder.reset)
         }
+        museMeta.stringValue = strings.staleData
+        museMeta.textColor = .secondaryLabelColor
         setCodexTitle(suffix: strings.staleData)
         claudeMeta.stringValue = strings.staleData
         geminiMeta.stringValue = strings.staleData
@@ -2973,6 +3640,15 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         let strings = Strings.current
         menu.removeAllItems()
         menu.addItem(item(strings.refreshNow, #selector(refreshTapped)))
+        // 最近一次讀 Muse 的完整原因，以及沒有權限時的設定入口。
+        if let note = currentMuseNote, let detail = strings.museNoteDetails[note] {
+            let info = NSMenuItem(title: detail, action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(info)
+        }
+        if (currentMuseNote == "noPermission" || lastSummary?.muse?.installed == true) && !MuseAX.isTrusted(prompt: false) {
+            menu.addItem(item(strings.museOpenAccessibility, #selector(openAccessibilitySettings)))
+        }
 
         let languageItem = NSMenuItem(title: strings.languageMenu, action: nil, keyEquivalent: "")
         let languageSubmenu = NSMenu()
@@ -3091,8 +3767,13 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         let token = UUID()
         activeRefreshToken = token
         beginLoadingUI()
+        // 只有使用者按「更新」才讀 Muse 設定頁；背景 60 秒重整（manual == false）從不碰 Muse。
+        let readMuse = manual
+        let promptMuse = manual && !musePermissionPrompted
+        if promptMuse { musePermissionPrompted = true }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
+            if readMuse { self.readMuseSettings(prompt: promptMuse) }
             let process = Process()
             // Last-resort env lookup only if neither the bundle nor node-path yielded a
             // node — it works when run from a shell but not under launchd.
@@ -3168,6 +3849,64 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         }
     }
 
+    // 背景執行緒：讀 Muse 設定頁 → 交 usage-summary.js --set-muse-ax 檢查並寫檔。失敗只記代碼、不動資料檔。
+    private func readMuseSettings(prompt: Bool) {
+        let code: String?
+        switch MuseAX.read(promptForPermission: prompt) {
+        case .noPermission: code = "noPermission"
+        case .notRunning: code = "notRunning"
+        case .noWindow: code = "noWindow"
+        case .otherDialog: code = "otherDialog"
+        case .notFound: code = "notFound"
+        case .read(let texts, let closedOk):
+            let saved = saveMuseTexts(texts)
+            code = saved != nil ? saved : (closedOk ? nil : "notClosed")
+        }
+        DispatchQueue.main.async { self.museNote = code.map { ($0, Date()) } }
+    }
+
+    // 回傳 nil＝已寫入；否則是失敗代碼。輸入只有過濾後的用量字，輸出只有一行結果，都不落地。
+    private func saveMuseTexts(_ texts: [String]) -> String? {
+        guard let input = try? JSONSerialization.data(withJSONObject: ["texts": texts]) else { return "badValue" }
+        let node = Runtime.nodePath
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: node.isEmpty ? "/usr/bin/env" : node)
+        process.arguments = (node.isEmpty ? ["node"] : []) + [Runtime.scriptPath, "--set-muse-ax"]
+        let stdin = Pipe()
+        let stdout = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        let exited = DispatchGroup()
+        exited.enter()
+        process.terminationHandler = { _ in exited.leave() }
+        do { try process.run() } catch { return "writeFailed" }
+        stdin.fileHandleForWriting.write(input)
+        try? stdin.fileHandleForWriting.close()
+        if exited.wait(timeout: .now() + 10) == .timedOut {
+            process.terminate()
+            return "writeFailed"
+        }
+        let output = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
+        switch process.terminationStatus {
+        case 0: return nil
+        case 3:
+            let error = (try? JSONSerialization.jsonObject(with: output) as? [String: Any])?["error"] as? String
+            return error == "not_found" ? "notFound" : "badValue"
+        default: return "writeFailed"
+        }
+    }
+
+    @objc private func openAccessibilitySettings() {
+        guard let url = URL(string: MuseAX.accessibilitySettingsURL) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private var currentMuseNote: String? {
+        guard let note = museNote, Date().timeIntervalSince(note.at) < 600 else { return nil }
+        return note.code
+    }
+
     // Runs at most once per refresh: only the token of the refresh in flight counts.
     private func finishRefresh(_ token: UUID) {
         guard token == activeRefreshToken else { return }
@@ -3223,6 +3962,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         claudeMeta.stringValue = claudeFresh ? strings.dataTime(formatGeneratedAt(claude?.fetchedAt ?? "")) : strings.staleData
         claudeMeta.textColor = claudeFresh ? Palette.faint : .secondaryLabelColor
         updateGemini(summary.gemini)
+        updateMuse(summary.muse)
         if isRefreshing && pendingManualRefresh {
             setStatus(strings.updating)
         } else if codexFresh && claudeFresh, let completedAt = lastCompletedAt {
@@ -3260,6 +4000,46 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         else if querying { geminiMeta.stringValue = strings.geminiQuerying }
         else { geminiMeta.stringValue = strings.staleData }
         geminiMeta.textColor = hasData ? Palette.faint : .secondaryLabelColor
+    }
+
+    // Muse：資料檔（手動或 Muse 自動回報，標題右側分別寫「手動」「Muse 回報」）。重設時間已過的週額度顯示未知（不假設回滿）；額外符元不會過期，
+    // 但資料超過 36 小時（由 usage-summary.js 判斷）就把標題右側改成「過舊 MM/dd」提醒重新抄一次。讀取失敗不影響狀態列。
+    private func updateMuse(_ muse: MuseSummary?) {
+        let strings = Strings.current
+        let note = currentMuseNote
+        // 沒有資料檔但剛按過更新而讀不到：也把區塊顯示出來，讓原因看得到（數字都是未知）。
+        setMuseVisible(muse?.installed == true || note != nil)
+        guard let muse, muse.installed == true else {
+            if let note {
+                museWeek.render(remaining: nil, resetText: "")
+                museExtra.render(remaining: nil, resetText: "")
+                museMeta.stringValue = strings.museNotes[note] ?? strings.staleData
+                museMeta.textColor = .secondaryLabelColor
+            }
+            return
+        }
+        let ok = muse.available == true
+        let now = Date().timeIntervalSince1970
+        var weekRemaining: Double? = nil
+        var weekReset: Double? = nil
+        if ok, let reset = muse.week?.resetsAt, reset > now, let value = muse.week?.remainingPercent {
+            weekRemaining = min(max(value, 0), 100)
+            weekReset = reset
+        }
+        museWeek.render(remaining: weekRemaining, resetText: formatResetHint(weekReset))
+        let extraRemaining = ok ? muse.extra?.remainingPercent.map { min(max($0, 0), 100) } : nil
+        let extraText = (ok ? muse.extra?.remainingTokens : nil).map { strings.tokensLeft(strings.tokenAmount($0)) } ?? ""
+        museExtra.render(remaining: extraRemaining, resetText: extraText)
+        let when = formatLastSuccess(muse.observedAt)
+        if !ok || when == nil { museMeta.stringValue = strings.staleData }
+        else if muse.stale == true { museMeta.stringValue = strings.museOld(when!) }
+        else { museMeta.stringValue = muse.source == "muse_report" ? strings.museReported(when!) : (muse.source == "muse_button" ? strings.museRead(when!) : strings.museManual(when!)) }
+        museMeta.textColor = (ok && muse.stale != true && when != nil) ? Palette.faint : .secondaryLabelColor
+        // 這次按更新讀不到：數字保留上次的，標題右側改成一句短原因（10 分鐘內）。
+        if let note, let text = strings.museNotes[note] {
+            museMeta.stringValue = text
+            museMeta.textColor = .secondaryLabelColor
+        }
     }
 
     private func isFresh(_ timestamp: String?, source: String? = nil) -> Bool {
@@ -3384,15 +4164,17 @@ func runHeadless(_ command: String) -> Never {
         print("columns: label \(Int(Metrics.labelWidth)) | bar \(Int(Metrics.barWidth)) | reset \(Int(Metrics.resetWidth)) | percent \(Int(Metrics.percentWidth)), panel width \(Int(Metrics.width))pt  \(columnsOK ? "ok" : "PROBLEM")")
         if !columnsOK { problems.append("row or header columns overlap") }
         // 有沒有 Gemini 區塊兩種都量；Codex 5 小時列在或不在也各量一次。
+        for museShown in [false, true] {
         for geminiShown in [false, true] {
         for codexRows in [2, 1] {
         Metrics.codexRowCount = codexRows
         Metrics.geminiVisible = geminiShown
-        let layoutName = (codexRows == 2 ? "5-row" : "4-row") + (geminiShown ? "+gemini" : "")
+        Metrics.museVisible = museShown
+        let layoutName = (codexRows == 2 ? "5-row" : "4-row") + (geminiShown ? "+gemini" : "") + (museShown ? "+muse" : "")
         print("== layout \(layoutName) (Codex rows: \(codexRows), Gemini: \(geminiShown ? "shown" : "hidden")), panel \(Int(Metrics.width))x\(Int(Metrics.height))pt ==")
         // Vertical geometry: every visible row inside the panel, in order, without overlap,
         // and the divider and Claude title between the last Codex row and the first Claude row.
-        let visibleRows = (codexRows == 2 ? [0, 1, 2, 3, 4] : [1, 2, 3, 4]) + (geminiShown ? [5, 6] : [])
+        let visibleRows = (codexRows == 2 ? [0, 1, 2, 3, 4] : [1, 2, 3, 4]) + (geminiShown ? [5, 6] : []) + (museShown ? [7, 8] : [])
         var previousBottom = Metrics.codexTitleY  // y of the element above, AppKit coordinates
         var geometryOK = true
         for index in visibleRows {
@@ -3411,6 +4193,11 @@ func runHeadless(_ command: String) -> Never {
                     problems.append("\(layoutName) Gemini divider/title out of order") }
                 previousBottom = Metrics.geminiTitleY
             }
+            if museShown && index == (geminiShown ? 6 : 4) {
+                if !(Metrics.museDividerY + 1 <= y && Metrics.museTitleY + Metrics.titleHeight <= Metrics.museDividerY) { geometryOK = false
+                    problems.append("\(layoutName) Muse divider/title out of order") }
+                previousBottom = Metrics.museTitleY
+            }
         }
         // The 4-row panel must be exactly one row pitch shorter than the 5-row one.
         if codexRows == 2 { fiveRowHeight = Metrics.height }
@@ -3422,9 +4209,11 @@ func runHeadless(_ command: String) -> Never {
             problems.append("\(layoutName) bottom padding \(Metrics.rowY(Metrics.lastRowIndex)) != \(Metrics.topPadding)") }
         // Compact target: even the tallest layout (every section, both Codex rows) stays
         // within the scaled 200pt design target.
-        if Metrics.height > Metrics.heightTarget { geometryOK = false
+        // Muse 區塊是額外加在最下面的一段，不算進原本 200pt 的精簡目標。
+        if Metrics.height > Metrics.heightTarget + (museShown ? Metrics.museBlockHeight : 0) { geometryOK = false
             problems.append("\(layoutName) height \(Metrics.height) exceeds the \(Int(Metrics.heightTarget))pt compact target") }
         print("geometry \(layoutName): \(geometryOK ? "ok" : "PROBLEM")")
+        }
         }
         }
         for language in [Language.zhHant, Language.english] {
@@ -3439,6 +4228,14 @@ func runHeadless(_ command: String) -> Never {
                 ("dataTime", strings.dataTime("23:59"), Metrics.metaWidth, Fonts.meta),
                 ("staleData", strings.staleData, Metrics.metaWidth, Fonts.meta),
                 ("geminiQuerying", strings.geminiQuerying, Metrics.metaWidth, Fonts.meta),
+                ("museTitle", strings.museTitle, Metrics.nameWidth, Fonts.title),
+                ("museManual", strings.museManual("12/31"), Metrics.metaWidth, Fonts.meta),
+                ("museReported", strings.museReported("12/31"), Metrics.metaWidth, Fonts.meta),
+                ("museOld", strings.museOld("12/31"), Metrics.metaWidth, Fonts.meta),
+                ("museRead", strings.museRead("12/31"), Metrics.metaWidth, Fonts.meta),
+            ] + strings.museNotes.sorted { $0.key < $1.key }.map { ("museNote.\($0.key)", $0.value, Metrics.metaWidth, Fonts.meta) } + [
+                ("museExtra", strings.museExtra, Metrics.labelWidth, Fonts.rowLabel),
+                ("tokensLeft", strings.tokensLeft(strings.tokenAmount(99.9e8)), Metrics.resetWidth, Fonts.reset),
                 ("fiveHour", strings.fiveHour, Metrics.labelWidth, Fonts.rowLabel),
                 ("oneWeek", strings.oneWeek, Metrics.labelWidth, Fonts.rowLabel),
                 ("modelSonnet", "Sonnet", Metrics.labelWidth, Fonts.rowLabel),
@@ -3464,11 +4261,12 @@ func runHeadless(_ command: String) -> Never {
         }
         Metrics.codexRowCount = 2
         Metrics.geminiVisible = false
+        Metrics.museVisible = false
         guard problems.isEmpty else {
             FileHandle.standardError.write(Data(("\n" + problems.joined(separator: "\n") + "\n").utf8))
             exit(1)
         }
-        print("\nno overflow in either language, in the 5-row and 4-row layouts, with and without Gemini")
+        print("\nno overflow in either language, in the 5-row and 4-row layouts, with and without Gemini and Muse")
     case "--check-row-toggle":
         // Exercises hide/restore of the Codex 5-hour row through loading, failure, language
         // switch, missing key, stale data and recovery, on a panel that is never shown.
@@ -3480,6 +4278,44 @@ func runHeadless(_ command: String) -> Never {
             exit(1)
         }
         print("\nrow toggle: all transitions ok")
+    case "--check-muse-ax":
+        // 假資料測試：只認「剛好一個設定對話框、裡面剛好一行重設字」，聊天內容不在對話框裡；只留用量格式的字。
+        var problems: [String] = []
+        func expect(_ name: String, _ dialogs: [[String]], _ want: [String]?) {
+            let got = MuseAX.pickSettingsTexts(dialogs)
+            print("\(got == want ? "ok  " : "FAIL") \(name)")
+            if got != want { problems.append("\(name): got \(String(describing: got))") }
+        }
+        let general = ["一般", "帳號管理中心", "使用量", "免費方案", "每週上限會於 12月17日重設", "已使用 7%", "額外符元", "已使用 0%（剩餘 30 億個符元）", "升級", "語言", "Keep computer awake"]
+        let kept = ["免費方案", "每週上限會於 12月17日重設", "已使用 7%", "額外符元", "已使用 0%（剩餘 30 億個符元）"]
+        expect("設定頁正常", [general], kept)
+        expect("沒有對話框", [], nil)
+        expect("只有設定清單（沒有用量）", [["設定", "一般", "瀏覽器", "登出"]], nil)
+        expect("兩個對話框都有重設字（不採用）", [general, general], nil)
+        expect("對話框裡有兩行重設字（聊天表格混進來，不採用）", [general + ["每週上限會於 12月24日重設", "已使用 99%"]], nil)
+        expect("另一個對話框是聊天表格（只有一個含重設字的才採用）", [["重設時間", "已使用 50%", "額外符元"], general], kept)
+        expect("無關的字（含個資、長句）全部濾掉", [["某人的對話：每週上限會於 12月17日重設 嗎？", "重設時間是 12/17", "已使用 7% 這樣對嗎", "每週上限會於 12月17日重設", "已使用 8%", "額外符元", "已使用 1%（剩餘 29.5 億個符元）"]],
+               ["每週上限會於 12月17日重設", "已使用 8%", "額外符元", "已使用 1%（剩餘 29.5 億個符元）"])
+        // 叫出視窗的計畫（純函式）。
+        func expectPlan(_ name: String, _ got: MuseAX.Prep, _ want: MuseAX.Prep) {
+            print("\(got == want ? "ok  " : "FAIL") \(name)")
+            if got != want { problems.append("\(name): got \(got)") }
+        }
+        expectPlan("視窗開著 → 什麼都不做", MuseAX.plan(running: true, hidden: false, windows: 1, minimized: 0), MuseAX.Prep())
+        expectPlan("一個開著一個縮小 → 什麼都不做", MuseAX.plan(running: true, hidden: false, windows: 2, minimized: 1), MuseAX.Prep())
+        expectPlan("視窗關了 → 背景重新開啟", MuseAX.plan(running: true, hidden: false, windows: 0, minimized: 0), MuseAX.Prep(reopen: true))
+        expectPlan("全部縮小 → 放出第一個", MuseAX.plan(running: true, hidden: false, windows: 2, minimized: 2), MuseAX.Prep(unminimizeFirst: true))
+        expectPlan("隱藏 → 取消隱藏", MuseAX.plan(running: true, hidden: true, windows: 1, minimized: 0), MuseAX.Prep(unhide: true))
+        expectPlan("隱藏且沒視窗 → 取消隱藏＋重新開啟", MuseAX.plan(running: true, hidden: true, windows: 0, minimized: 0), MuseAX.Prep(unhide: true, reopen: true))
+        expectPlan("App 沒開 → 背景開啟", MuseAX.plan(running: false, hidden: false, windows: 0, minimized: 0), MuseAX.Prep(launch: true))
+        let enKeys = Set(Strings.english.museNotes.keys), zhKeys = Set(Strings.zhHant.museNotes.keys)
+        let detailKeys = Set(Strings.english.museNoteDetails.keys).union(Strings.zhHant.museNoteDetails.keys)
+        if enKeys != zhKeys || detailKeys != zhKeys { problems.append("museNotes keys differ between languages") } else { print("ok   兩種語言的原因代碼一致（\(zhKeys.count) 種）") }
+        guard problems.isEmpty else {
+            FileHandle.standardError.write(Data(("\nmuse ax problems:\n" + problems.joined(separator: "\n") + "\n").utf8))
+            exit(1)
+        }
+        print("\nmuse ax: all checks ok")
     case "--status":
         print("version: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")")
         print("packaged: \(Runtime.isPackaged)")
@@ -3522,19 +4358,32 @@ ROOT="${AGENT_USAGE_WIDGET_DIR:-$HOME/.agent-usage-widget}"
 BUILD_DIR="$ROOT/build"
 BIN="$BUILD_DIR/AgentUsageWidget"
 APP="$BUILD_DIR/AgentUsageWidget.app"
+SOURCE="$ROOT/Sources/AgentUsageWidget/main.swift"
+STAMP_FILE="$BUILD_DIR/.source-stamp"
 
 mkdir -p "$BUILD_DIR" "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -o "$BIN" "$ROOT/Sources/AgentUsageWidget/main.swift"
-# 先刪舊執行檔再複製：直接覆蓋同一個檔案時，系統仍記著舊簽章，執行時會被強制結束。
-rm -f "$APP/Contents/MacOS/AgentUsageWidget"
-cp "$BIN" "$APP/Contents/MacOS/AgentUsageWidget"
-cp "$ROOT/App/Info.plist" "$APP/Contents/Info.plist"
-# 對整個 .app 重新做 ad hoc 簽章（連結器只簽了執行檔本身，放進 bundle 後簽章與內容不符），
-# 簽完驗證，失敗就停，不啟動簽章失效的 App。
-codesign --force --sign - "$APP"
-if ! codesign -v "$APP"; then
-  echo "AgentUsageWidget.app 簽章驗證失敗，未啟動。" >&2
-  exit 1
+# 原始碼與 App 設定檔都沒變、App 還在而且簽章有效，就直接啟動，不重新編譯。
+# 原因：這裡用的是 ad hoc 簽章，系統「輔助使用」授權綁的是執行檔的雜湊。同一份原始碼、同一個編譯器編出來的檔相同
+# （2026-12-11 實測），但 Xcode／命令列工具一更新，下次開機重編出來的檔就不同，授權會無聲失效。
+STAMP="$(cat "$SOURCE" "$ROOT/App/Info.plist" | shasum -a 256 | cut -d' ' -f1)"
+if [[ -x "$APP/Contents/MacOS/AgentUsageWidget" && -f "$STAMP_FILE" && "$(cat "$STAMP_FILE")" == "$STAMP" ]] \
+   && codesign -v "$APP" >/dev/null 2>&1; then
+  echo "原始碼沒變，沿用已編好的 AgentUsageWidget.app（輔助使用授權不受影響）。"
+else
+  swiftc -O -o "$BIN" "$SOURCE"
+  # 先刪舊執行檔再複製：直接覆蓋同一個檔案時，系統仍記著舊簽章，執行時會被強制結束。
+  rm -f "$APP/Contents/MacOS/AgentUsageWidget"
+  cp "$BIN" "$APP/Contents/MacOS/AgentUsageWidget"
+  cp "$ROOT/App/Info.plist" "$APP/Contents/Info.plist"
+  # 對整個 .app 重新做 ad hoc 簽章（連結器只簽了執行檔本身，放進 bundle 後簽章與內容不符），
+  # 簽完驗證，失敗就停，不啟動簽章失效的 App。
+  codesign --force --sign - "$APP"
+  if ! codesign -v "$APP"; then
+    echo "AgentUsageWidget.app 簽章驗證失敗，未啟動。" >&2
+    exit 1
+  fi
+  printf '%s\n' "$STAMP" > "$STAMP_FILE"
+  echo "已重新編譯 AgentUsageWidget.app；如果有用到 Muse 按鈕讀取，要到 系統設定 > 隱私權與安全性 > 輔助使用 把 AgentUsageWidget 關掉再打開一次。"
 fi
 
 if command -v pgrep >/dev/null 2>&1 && pgrep -x AgentUsageWidget >/dev/null 2>&1; then

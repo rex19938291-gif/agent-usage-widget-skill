@@ -262,6 +262,22 @@ Windows are identified by their **duration**, never by their position in the res
 Neither API keeps a fixed slot per window: on a Codex plan with no 5-hour limit,
 `primary_window` is the weekly one and `secondary_window` is null.
 
+### Meta Muse（手動資料檔）
+
+Muse 的用量只在 Muse App 畫面（設定→一般→使用量）。2026-12-10 盤點 `~/Library/Application Support/com.meta.endo`、`~/Library/Caches/com.meta.endo`與 Muse 偏好設定：只有功能開關，沒有用量數字；App 網路快取（`Cache.db`、`WebKit`）含登入資料，**不讀、不攔截 App 連線、不呼叫 Meta 私有介面，也不用需要登入的 `muse` 指令**。所以 Muse 走手動資料檔：
+
+- 資料檔 `$INSTALL_DIR/muse-usage.json`（權限 600），沒有這個檔小工具就不顯示 Muse 區塊。
+- 看完 App 畫面後寫入（`--extra-left` 可寫 `30億`、`3000000000`）：
+
+```bash
+"$(cat ~/.agent-usage-widget/node-path)" ~/.agent-usage-widget/scripts/usage-summary.js --set-muse \
+  --week-used=1 --reset=2026-12-17 --extra-used=0 --extra-left=30億 [--observed=2026-12-10T17:55:00+08:00]
+```
+
+- 面板照其他列的慣例顯示「剩下多少」：`1 週` 列＝100 − 已使用％、右側重設日；`額外` 列＝額外符元剩餘％、右側剩餘量（如「剩30億」）。`--text` 查詢同時寫出已使用％。
+- 標題右側是資料時間，依資料檔 `source` 標來源：手動抄寫寫「手動 HH:mm」；Muse 自動回報（`source` 為「Muse 自動回報（report_usage）」，由 Muse 收件程式寫入）寫「Muse 回報 HH:mm」。超過 36 小時改「過舊 MM/dd」（Muse 每天自動回報一次，留 12 小時緩衝）。手動只有重設日期，當天 0:00 起週額度顯示未知；自動回報帶 `weekResetAt`（台北時間重設時刻）時，到那個時刻才顯示未知（都不假設回滿）。小工具本身不新增任何排程。
+- 按更新讀取（2026-12-11）：只有使用者按小工具「更新」時，小工具才用 macOS 輔助使用（需在系統設定授權 AgentUsageWidget）開 Muse「設定→一般」、只讀方案／重設日／已使用％／額外符元那幾行、讀完關掉自己開的設定頁；Muse 沒開、視窗關了、縮到 Dock 或隱藏時，先在背景把視窗叫出來（約 10 秒內；Muse 16.0 背景開啟叫不回視窗時改按「Muse > 設定」，前景立刻換回），讀完不論成敗都還原（自己開的視窗按關閉鈕關掉、縮小與隱藏放回原狀、前景換回，不結束 App），經 `usage-summary.js --set-muse-ax` 檢查後寫入（`source`「Muse 設定頁（按更新讀取）」，標題右側「讀取 HH:mm」）；讀不到就保留舊資料並在標題右側寫一句原因，背景重整從不讀 Muse。`run-widget.sh` 只在 `main.swift` 或 App 設定檔變了才重編，避免 ad hoc 簽章的輔助使用授權每次開機失效。
+
 ## 顯示方式
 
 - 字級：執行時讀 `NSFont.menuBarFont(ofSize: 0).pointSize`（選單列字級，一般 Mac 為 13 點）當基準，不寫死。列標籤、重置時間、資料時間、「更新 hh:mm」、「—」都用這個大小；服務名稱與百分比大 1 點。寬高、列高、間距都按「基準 ÷ 10.5」等比放大，文字欄寬依中英文最長字串實測決定，所以不會截斷。13 點基準時：寬 312 點，高度 Codex＋Claude 173 點、加 Gemini 244 點，Codex 無 5 小時視窗時各少 20 點。

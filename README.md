@@ -11,6 +11,7 @@
 - 顯示 Codex 的 `5 小時` 與 `1 週` 可用額度百分比。
 - 顯示 Claude 的 `5 小時`、`1 週` 與 `Sonnet` 可用額度百分比。
 - 每 60 秒自動刷新一次 Claude 官方用量。
+- 裝有 Meta Muse Mac App 時，按小工具的「更新」會讀取 Muse 設定頁的用量（需授權「輔助使用」；Muse 視窗關著會自動叫出來，讀完還原。背景刷新不會讀 Muse）。
 - 在對話中呼叫 `/agent-usage-widget-skill` 時，回報目前 Codex / Claude 剩餘百分比。
 - 在額度低或任務可能中斷時，產生本機任務恢復 checkpoint，等額度回復後讓 Claude Code / Codex 接續。
 - 以使用者層級 LaunchAgent 設定開機自動啟動。
@@ -179,6 +180,8 @@ checkpoint 可能包含本機路徑與任務細節，預設已加入 `.gitignore
 ## English
 
 Agent Skills-compatible skill for Claude Code and Codex. It installs a local macOS desktop widget that shows Claude and Codex quota availability as percentages (plus Gemini 5-hour and weekly quota when the Antigravity CLI `agy` is installed, read via its `/usage` command at no quota cost). When invoked as `/agent-usage-widget-skill`, it can also report current local remaining percentages and recovery-to-100% times if the active agent environment can access the same Mac home directory and Keychain.
+
+With the Meta Muse Mac app installed, clicking the widget's refresh button also reads usage from Muse's settings page (needs the Accessibility permission; a closed Muse window is reopened and then restored). Background refreshes never read Muse.
 
 ## Public Safety Summary
 
