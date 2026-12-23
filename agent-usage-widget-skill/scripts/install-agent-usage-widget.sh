@@ -1581,9 +1581,11 @@ function parseMuseSettingsTexts(texts, { at = new Date(), previous = null } = {}
     extraRemainingTokens: extraLeft,
     source: MUSE_BUTTON_SOURCE,
   };
-  // 設定頁只有日期。舊紀錄（Muse 回報或上次讀取）同一個重設日有完整時刻就沿用，否則只存日期。
-  if (previous && previous.weekResetDate === resetDate && museResetAtEpoch(previous.weekResetAt, resetDate)) {
-    record.weekResetAt = previous.weekResetAt;
+  // 設定頁只有日期。舊紀錄（Muse 回報或上次讀取）有完整時刻就沿用：同一個重設日照抄；
+  // 剛好晚 7、14、21 或 28 天就把同一個時刻推到新的重設日（每週一輪）。其他情況只存日期。
+  if (previous && museResetAtEpoch(previous.weekResetAt, previous.weekResetDate)) {
+    const days = (Date.parse(`${resetDate}T00:00:00Z`) - Date.parse(`${previous.weekResetDate}T00:00:00Z`)) / 86400000;
+    if (days >= 0 && days <= 28 && days % 7 === 0) record.weekResetAt = `${resetDate}${previous.weekResetAt.slice(10)}`;
   }
   return { ok: true, record };
 }
