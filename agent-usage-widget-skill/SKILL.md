@@ -180,6 +180,21 @@ It writes the app to `$HOME/.agent-usage-widget` and creates a user LaunchAgent 
 `$HOME/Library/LaunchAgents/com.agentusage.widget.plist`. The packaged channel uses the same
 LaunchAgent label but points it at `/Applications`.
 
+## Staying visible
+
+"The process is running" does not mean "the widget is on the desktop". Check the window, not the PID.
+
+- The panel uses `.fullScreenNone`. Without it macOS may take it as a Split View tile when full-screen
+  spaces are merged in Mission Control, and it can end up in no space at all (2026-12-23).
+- Every 10 seconds the widget checks that its window is on screen; three misses in a row restart it, at most
+  once per five minutes, never while the display is asleep or locked. Each restart is recorded in
+  `$HOME/.agent-usage-widget/visibility.log`.
+- Source installs run under launchd `KeepAlive` through `run-widget.sh --supervise`, so a quit, crash or
+  kill brings it back in about ten seconds. The menu therefore says "Restart widget". To stop it for good,
+  turn off start-at-login and then quit, or `launchctl bootout gui/$(id -u)/com.agentusage.widget` first.
+- Drill: `pkill -USR1 -x AgentUsageWidget` deliberately loses the window; it must be back within a minute.
+- Offline logic check: `AgentUsageWidget --check-visibility`.
+
 ## Data Sources
 
 Both services prefer official observations and retain bounded local fallbacks.
@@ -343,15 +358,16 @@ launchctl list | grep com.agentusage.widget
 ```
 
 After a source update, also inspect the live executable path. An older checkout can leave an
-`AgentUsageWidget` process running; `run-widget.sh` then sees the shared process name and exits
-without starting the newly installed copy. The accepted path must start with
+`AgentUsageWidget` process running, and a newly started copy exits when it finds one already
+running. The accepted path must start with
 `$HOME/.agent-usage-widget/`:
 
 ```bash
 ps -axo pid=,command= | grep '[A]gentUsageWidget.app/Contents/MacOS/AgentUsageWidget'
 ```
 
-If the only live path is another checkout, stop that specific old PID, run
+If the only live path is another checkout, stop that specific old PID (if launchd keeps bringing it
+back, `launchctl bootout gui/$(id -u)/com.agentusage.widget` first), run
 `$HOME/.agent-usage-widget/run-widget.sh` once, and inspect the process path again. Do not report
 the update as active merely because the installer printed `Installed Agent Usage Widget`.
 
@@ -385,8 +401,9 @@ sudo pkgutil --forget com.agentusage.widget.pkg 2>/dev/null || true
 
 Deleting the cloned repository does **not** uninstall anything: installing copies files into
 `$HOME` and, for the packaged channel, `/Applications`. The widget has no Dock icon or menu
-bar item (`LSUIElement`), so it cannot be quit from the app switcher — use its right-click
-menu, or `pkill -x AgentUsageWidget`.
+bar item (`LSUIElement`), so it cannot be quit from the app switcher. A packaged install quits from
+its right-click menu or with `pkill -x AgentUsageWidget`. A source install with start-at-login on
+comes back after either; stop it as described in "Staying visible".
 
 ## Freshness and failed refreshes
 
@@ -411,7 +428,7 @@ change login or create a scheduler as part of quota recovery. Real authenticated
 must be verified separately from the offline suite.
 
 Run the offline regression suite from the repository root with
-`node --test tests/usage-freshness.test.cjs tests/gemini-quota.test.cjs` (the Gemini suite uses a
+`node --test tests/usage-freshness.test.cjs tests/gemini-quota.test.cjs tests/keychain-login.test.cjs` (the Gemini suite uses a
 fake `agy`; real `agy` access is verified separately with `--quota-only --refresh-gemini --text`), then compile the widget and run
 `AgentUsageWidget --check-layout`. Restart only the identified installed widget process
 and verify its executable path. Passing offline tests does not prove live quota access.

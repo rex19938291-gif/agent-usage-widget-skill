@@ -617,13 +617,112 @@ test('Fable 每週欄: 429 加上被拒絕的一輪不會復活舊的每模型�
 // 以固定時間執行：在腳本最前面覆寫 Date，讓 Date.now() 與 new Date() 一致可控。
 function runAt(f, at, ...args) {
   const timed = f.script.replace(/\.js$/, '.timed.js');
-  const prefix = `{ const RealDate = Date; const fixed = Number(process.env.FAKE_NOW);
+  const prefix = `{ const RealDate = Date; let fixed = Number(process.env.FAKE_NOW);
+global.setTestTime = value => { fixed = value; };
 global.Date = class extends RealDate { constructor(...a) { super(...(a.length ? a : [fixed])); } static now() { return fixed; } }; }\n`;
   const body = fs.readFileSync(f.script, 'utf8');
   const shebang = body.startsWith('#!') ? body.slice(0, body.indexOf('\n') + 1) : '';
   fs.writeFileSync(timed, shebang + prefix + body.slice(shebang.length));
   return execFileSync(process.execPath, [timed, '--quota-only', ...args], {env: {HOME: f.home, PATH: '/usr/bin:/bin', FAKE_NOW: String(at)}, encoding: 'utf8', timeout: RUN_TIMEOUT});
 }
+for (const [login, delay, expectedRequests] of [
+  ['missing', 12000, [['/v1/messages', 16000]]],
+  ['expired', 12000, [['/v1/messages', 16000]]],
+  ['valid', 7000, [['/api/oauth/usage', 8000], ['/v1/messages', 8000]]],
+  ['missing-scope', 7000, [['/v1/messages', 8000]]],
+]) test(`Claude messages timeout: ${login} CLI login uses the expected budget and request count`, t => {
+  const f = fixture(t);
+  const startedAt = Date.now();
+  f.mock(`
+readClaudeLongLivedLogin = () => "dummy";
+readClaudeCliLogin = () => ({
+  accessToken: ${login === 'missing' ? '""' : '"dummy-cli"'},
+  expiresAt: nowMs + ${login === 'expired' ? -60000 : 3600000},
+  hasProfileScope: ${login !== 'missing-scope'},
+  hasRefresh: false,
+});
+const timeouts = new WeakMap();
+AbortSignal.timeout = ms => {
+  const signal = new AbortController().signal;
+  timeouts.set(signal, ms);
+  return signal;
+};
+fetch = async (url, options) => {
+  const requestPath = new URL(url).pathname;
+  const timeout = timeouts.get(options.signal);
+  fs.appendFileSync(path.join(HOME, "requests.txt"), JSON.stringify([requestPath, timeout]) + "\\n");
+  if (requestPath === "/api/oauth/usage") return {status: 500};
+  if (requestPath !== "/v1/messages") throw new Error("unexpected request");
+  setTestTime(Date.now() + Math.min(timeout, ${delay}));
+  if (${delay} >= timeout) throw new DOMException("test timeout", "TimeoutError");
+  return {status: 200, headers: new Headers(${JSON.stringify(headersAt())})};
+};`);
+  const {claude} = JSON.parse(runAt(f, startedAt, '--refresh-claude'));
+  const requests = fs.readFileSync(path.join(f.home, 'requests.txt'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(requests, expectedRequests);
+  assert.equal(claude.official.source, 'oauth_headers');
+  assert.equal(claude.official.weekAll.usedPercent, 76);
+  assert.equal(Date.parse(claude.official.fetchedAt), startedAt + delay);
+});
+
+test('delayed refresh: Claude accepts usage received six seconds after launch', t => {
+  const f = fixture(t);
+  const startedAt = Date.now();
+  f.mock(`
+readClaudeLongLivedLogin = () => "dummy";
+fetch = async () => {
+  setTestTime(nowMs + 6000);
+  return {status: 200, json: async () => ({
+    five_hour: {utilization: 39, resets_at: nowMs / 1000 + 3600},
+  })};
+};`);
+  const {claude} = JSON.parse(runAt(f, startedAt, '--refresh-claude'));
+  assert.equal(Date.parse(claude.official.fetchedAt), startedAt + 6000);
+  assert.equal(claude.official.available, true);
+  assert.equal(claude.official.fiveHour.usedPercent, 39);
+});
+
+test('delayed refresh: Codex prefers a newly completed app-server result over a session record', t => {
+  const f = fixture(t);
+  record(f, {age: 1000, percent: 77});
+  const startedAt = Date.now();
+  f.mock(`
+resolveCodexCliPath = () => "fake-codex";
+runCodexAppServer = async () => {
+  setTestTime(nowMs + 6000);
+  return {rateLimits: {primary: {usedPercent: 12, windowDurationMins: 10080, resetsAt: nowMs / 1000 + 3600}}};
+};`);
+  const {codex} = JSON.parse(runAt(f, startedAt, '--refresh-codex'));
+  assert.equal(codex.official.source, 'app_server');
+  assert.equal(Date.parse(codex.official.fetchedAt), startedAt + 6000);
+  assert.equal(codex.rateLimits.secondary.used_percent, 12);
+});
+
+test('delayed refresh: windows that reset while waiting for other results are unknown in the report', t => {
+  const f = fixture(t);
+  const startedAt = Date.now();
+  f.claude.fiveHour.resetsAt = f.codex.fiveHour.resetsAt = (startedAt + 6000) / 1000;
+  f.save();
+  f.mock(`
+const readiness = [];
+const realSummarizeClaude = summarizeClaude;
+const realSummarizeCodex = summarizeCodex;
+summarizeClaude = () => { const result = realSummarizeClaude(); readiness.push(result); return result; };
+summarizeCodex = () => { const result = realSummarizeCodex(); readiness.push(result); return result; };
+summarizeGemini = async () => {
+  await Promise.all(readiness);
+  setTestTime(nowMs + 6000);
+  return null;
+};`);
+  const {claude, codex, generatedAt} = JSON.parse(runAt(f, startedAt));
+  assert.equal(Date.parse(generatedAt), startedAt + 6000);
+  assert.equal(claude.official.fiveHour.usedPercent, null);
+  assert.equal(codex.official.fiveHour.usedPercent, null);
+  assert.equal(codex.rateLimits.primary.used_percent, null);
+  assert.equal(claude.official.weekAll.usedPercent, 37);
+  assert.equal(codex.rateLimits.secondary.used_percent, 11);
+});
+
 const failureMocks = {
   401: f => scopedMock(f, {usageStatus: 401}),
   403: f => scopedMock(f, {usageStatus: 403}),
@@ -1205,4 +1304,15 @@ test('Codex app-server: 失敗不復活舊數字，且失敗也算進 10 分鐘�
   data = JSON.parse(f.run('--refresh'));
   assert.equal(f.codexRuns(), 1);
   assert.equal(data.codex.rateLimits?.secondary?.used_percent ?? null, null);
+});
+
+test('外層逾時要大於內層等待總和，否則會把查詢砍在半路、留下 10 分鐘的進行中狀態', () => {
+  const read = name => fs.readFileSync(path.join(__dirname, '../agent-usage-widget-skill/scripts', name), 'utf8');
+  const cap = (text, pattern) => { const found = text.match(pattern); assert.ok(found, `找不到 ${pattern}`); return Number(found[1]); };
+  const report = cap(read('report-current-usage.js'), /execFileSync\(resolveNodeBinary[\s\S]*?timeout: (\d+)/);
+  const checkpoint = cap(read('quota-continuation-checkpoint.js'), /timeout: (\d+), \/\/ Must outlast/);
+  const messages = cap(source, /"cli_login_expired" \? (\d+) : 8000/);
+  // CLI 版本 2 秒＋鑰匙圈 5 秒＋備援查詢＋桌面版登入查詢 8 秒。
+  assert.ok(report > 2000 + 5000 + messages + 8000, `外層 ${report} 毫秒太短`);
+  assert.ok(checkpoint > report);
 });

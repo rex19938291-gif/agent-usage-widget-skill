@@ -229,7 +229,9 @@ function main() {
     raw = execFileSync(resolveNodeBinary(summaryScript), args, {
       encoding: "utf8",
       env: sanitizedEnv(),
-      timeout: 15000,
+      // Longer than every request the summary script may wait for, and equal to the widget's own
+      // cap. Killing it midway leaves the shared poll state in progress for ten minutes.
+      timeout: 45000,
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (error) {

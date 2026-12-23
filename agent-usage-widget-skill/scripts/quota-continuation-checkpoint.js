@@ -100,7 +100,7 @@ function readUsageSummary() {
     const raw = execFileSync(process.execPath, [REPORT_SCRIPT, "--json"], {
       encoding: "utf8",
       env: sanitizedEnv(),
-      timeout: 17000,
+      timeout: 50000, // Must outlast report-current-usage.js's own 45-second cap.
       stdio: ["ignore", "pipe", "pipe"],
     });
     return { summary: JSON.parse(raw), error: null };
