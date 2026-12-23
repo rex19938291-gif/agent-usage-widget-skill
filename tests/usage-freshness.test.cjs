@@ -1305,3 +1305,14 @@ test('Codex app-server: 失敗不復活舊數字，且失敗也算進 10 分鐘�
   assert.equal(f.codexRuns(), 1);
   assert.equal(data.codex.rateLimits?.secondary?.used_percent ?? null, null);
 });
+
+test('外層逾時要大於內層等待總和，否則會把查詢砍在半路、留下 10 分鐘的進行中狀態', () => {
+  const read = name => fs.readFileSync(path.join(__dirname, '../agent-usage-widget-skill/scripts', name), 'utf8');
+  const cap = (text, pattern) => { const found = text.match(pattern); assert.ok(found, `找不到 ${pattern}`); return Number(found[1]); };
+  const report = cap(read('report-current-usage.js'), /execFileSync\(resolveNodeBinary[\s\S]*?timeout: (\d+)/);
+  const checkpoint = cap(read('quota-continuation-checkpoint.js'), /timeout: (\d+), \/\/ Must outlast/);
+  const messages = cap(source, /"cli_login_expired" \? (\d+) : 8000/);
+  // CLI 版本 2 秒＋鑰匙圈 5 秒＋備援查詢＋桌面版登入查詢 8 秒。
+  assert.ok(report > 2000 + 5000 + messages + 8000, `外層 ${report} 毫秒太短`);
+  assert.ok(checkpoint > report);
+});
