@@ -180,6 +180,21 @@ It writes the app to `$HOME/.agent-usage-widget` and creates a user LaunchAgent 
 `$HOME/Library/LaunchAgents/com.agentusage.widget.plist`. The packaged channel uses the same
 LaunchAgent label but points it at `/Applications`.
 
+## Staying visible
+
+"The process is running" does not mean "the widget is on the desktop". Check the window, not the PID.
+
+- The panel uses `.fullScreenNone`. Without it macOS may take it as a Split View tile when full-screen
+  spaces are merged in Mission Control, and it can end up in no space at all (2026-12-23).
+- Every 10 seconds the widget checks that its window is on screen; three misses in a row restart it, at most
+  once per five minutes, never while the display is asleep or locked. Each restart is recorded in
+  `$HOME/.agent-usage-widget/visibility.log`.
+- Source installs run under launchd `KeepAlive` through `run-widget.sh --supervise`, so a quit, crash or
+  kill brings it back in about ten seconds. The menu therefore says "Restart widget". To stop it for good,
+  turn off start-at-login and then quit, or `launchctl bootout gui/$(id -u)/com.agentusage.widget` first.
+- Drill: `pkill -USR1 -x AgentUsageWidget` deliberately loses the window; it must be back within a minute.
+- Offline logic check: `AgentUsageWidget --check-visibility`.
+
 ## Data Sources
 
 Both services prefer official observations and retain bounded local fallbacks.

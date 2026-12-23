@@ -235,9 +235,20 @@ function readClaudeLongLivedLogin() {
 // External-command layer only (replaced in tests): a hard five-second cap, killed with
 // SIGKILL so a stuck or prompt-blocked `security` cannot hold the refresh.
 let CLAUDE_SECURITY_BIN = "/usr/bin/security";
+// The Keychain can hold several items with this service name (seen 2026-12-24: a leftover
+// one under account "unknown" without a usable login came back first). Ask for this macOS
+// user's own item, and take whichever comes first only when that one is absent or empty.
 function readClaudeKeychainRaw() {
-  return execFileSync(CLAUDE_SECURITY_BIN, ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+  const read = account => execFileSync(CLAUDE_SECURITY_BIN,
+    ["find-generic-password", "-s", "Claude Code-credentials", ...account, "-w"],
     { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    const own = read(["-a", require("os").userInfo().username]);
+    if (JSON.parse(own)?.claudeAiOauth?.accessToken) return own;
+  } catch (error) {
+    if (error?.code === "ETIMEDOUT") throw error; // Do not wait another five seconds.
+  }
+  return read([]);
 }
 
 function readClaudeCliLogin() {
@@ -346,19 +357,20 @@ function normalizeClaudeOfficial(data, cached, source) {
 }
 
 function parseClaudeUsageHeaders(headers, cached) {
+  const observedAt = Date.now();
   const window = name => {
     const utilization = headers.get(`anthropic-ratelimit-unified-${name}-utilization`);
     const reset = headers.get(`anthropic-ratelimit-unified-${name}-reset`);
     const fraction = utilization === null || utilization.trim() === "" ? NaN : Number(utilization);
     const seconds = reset === null || reset.trim() === "" ? NaN : Number(reset);
     const valid = Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 &&
-      Number.isFinite(seconds) && seconds * 1000 > nowMs;
+      Number.isFinite(seconds) && !isWindowExpired(seconds, observedAt);
     return { usedPercent: valid ? Math.round(fraction * 100) : null,
       resetsAt: valid ? seconds : null };
   };
   const fiveHour = window("5h"), weekAll = window("7d");
   return { available: Number.isFinite(fiveHour.usedPercent) || Number.isFinite(weekAll.usedPercent),
-    fetchedAt: new Date().toISOString(), source: "oauth_headers", fiveHour, weekAll, weekScoped: scopedUnknown(cached) };
+    fetchedAt: new Date(observedAt).toISOString(), source: "oauth_headers", fiveHour, weekAll, weekScoped: scopedUnknown(cached) };
 }
 
 function readClaudePollState() {
@@ -527,9 +539,11 @@ async function fetchClaudeLongLivedUsage(cached, { usageRetryAt = null, skipUsag
     }
   }
   if (!official?.available && credential) {
+    // An unavailable CLI login skipped the first request, leaving its eight seconds unused.
+    const timeoutMs = usageError === "cli_login_missing" || usageError === "cli_login_expired" ? 16000 : 8000;
     try {
       const response = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
         headers: { authorization: `Bearer ${credential}`, "anthropic-beta": "oauth-2025-04-20", "user-agent": userAgent,
           "anthropic-version": "2023-06-01", "content-type": "application/json" },
         body: JSON.stringify({ model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
@@ -970,12 +984,12 @@ function isSafeCookieValue(value) {
   return typeof value === "string" && value.length > 0 && !/[\r\n;]/.test(value);
 }
 
-function normalizeClaudeLimit(limit) {
+function normalizeClaudeLimit(limit, at = Date.now()) {
   if (!limit || typeof limit !== "object") return { usedPercent: null, resetsAt: null };
   let usedPercent = finiteOrNull(limit.utilization ?? limit.used_percentage ?? limit.usedPercent);
   let resetsAt = parseReset(limit.resets_at ?? limit.resetsAt);
   // Without a valid future reset, even a cached zero cannot describe this window.
-  if (!Number.isFinite(resetsAt) || isWindowExpired(resetsAt)) {
+  if (!Number.isFinite(resetsAt) || isWindowExpired(resetsAt, at)) {
     usedPercent = null;
     resetsAt = null;
   }
@@ -1006,8 +1020,8 @@ function normalizeClaudeLimitsArray(limits) {
   };
 }
 
-function isWindowExpired(resetsAtSeconds) {
-  return Number.isFinite(resetsAtSeconds) && resetsAtSeconds * 1000 <= nowMs;
+function isWindowExpired(resetsAtSeconds, at) {
+  return Number.isFinite(resetsAtSeconds) && resetsAtSeconds * 1000 <= at;
 }
 
 function pickClaudeWindow(data, exactKey, keyword) {
@@ -1022,41 +1036,42 @@ function pickClaudeWindow(data, exactKey, keyword) {
 }
 
 // Crossing a reset does not reveal usage in the new window.
-function applyWindowExpiry(window) {
+function applyWindowExpiry(window, at = Date.now()) {
   if (!window || typeof window !== "object") return window;
-  if (!isWindowExpired(window.resets_at)) return window;
+  if (Number.isFinite(window.resets_at) && !isWindowExpired(window.resets_at, at)) return window;
   return { ...window, used_percent: null, resets_at: null };
 }
 
 // Share this rule across the widget, text reports and machine-readable consumers.
 // A newly generated report must never make an old vendor observation look current.
-function isUsableObservation(official) {
-  const age = nowMs - Date.parse(official?.fetchedAt || "");
+function isUsableObservation(official, at = Date.now()) {
+  const age = at - Date.parse(official?.fetchedAt || "");
   if (!Number.isFinite(age) || age < -5000) return false;
   if (official.source === "session_record") return age <= 2 * 86400000;
   if (official.source === "app_server") return age <= CODEX_APP_SERVER_POLL_MS;
   return age <= (official.source?.startsWith("oauth_") ? CLAUDE_POLL_MS : 180000);
 }
 
-function enforceFreshUsage(summary) {
+function enforceFreshUsage(summary, at) {
   for (const vendor of ["claude", "codex"]) {
     const official = summary[vendor]?.official;
     if (!official) continue;
     for (const key of ["fiveHour", "week", "weekAll", "weekScoped", "weekSonnet"]) {
-      if (official[key]) official[key] = { ...official[key], ...normalizeClaudeLimit(official[key]) };
+      if (official[key]) official[key] = { ...official[key], ...normalizeClaudeLimit(official[key], at) };
     }
-    if (official.available && !official.error && official.cache !== "stale" && isUsableObservation(official)) continue;
+    if (official.available && !official.error && official.cache !== "stale" && isUsableObservation(official, at)) continue;
     official.available = false;
     official.error ||= "stale_usage";
     for (const key of ["fiveHour", "week", "weekAll", "weekScoped", "weekSonnet"]) {
       if (official[key]) official[key] = { ...official[key], usedPercent: null, resetsAt: null };
     }
   }
-  if (!summary.codex?.official?.available || !isUsableObservation(summary.codex?.official)) {
-    for (const key of ["primary", "secondary"]) {
-      const window = summary.codex?.rateLimits?.[key];
-      if (window) summary.codex.rateLimits[key] = { ...window, used_percent: null, resets_at: null };
-    }
+  for (const key of ["primary", "secondary"]) {
+    const window = summary.codex?.rateLimits?.[key];
+    if (!window) continue;
+    summary.codex.rateLimits[key] = summary.codex.official?.available
+      ? applyWindowExpiry(window, at)
+      : { ...window, used_percent: null, resets_at: null };
   }
   return summary;
 }
@@ -1089,8 +1104,9 @@ function parseReset(value) {
 
 function readClaudeUsageCache({ maxAgeMs }) {
   try {
+    const at = Date.now();
     const stat = fs.statSync(CLAUDE_USAGE_CACHE);
-    if (nowMs - stat.mtimeMs > maxAgeMs) return null;
+    if (at - stat.mtimeMs > maxAgeMs) return null;
     const cached = JSON.parse(fs.readFileSync(CLAUDE_USAGE_CACHE, "utf8"));
     if (!cached || cached.available !== true) return null;
     // weekSonnet is the pre-`limits` cache shape; keep reading it so an existing cache
@@ -1099,8 +1115,8 @@ function readClaudeUsageCache({ maxAgeMs }) {
     // Header observations never carry a per-model window. An older version could merge
     // a carried one into them, so such numbers are dropped on read; a per-model
     // observation time of its own must also be present and within ten minutes.
-    let scopedLimit = normalizeClaudeLimit(scoped);
-    const scopedAge = scoped && "fetchedAt" in scoped ? nowMs - Date.parse(scoped.fetchedAt || "") : 0;
+    let scopedLimit = normalizeClaudeLimit(scoped, at);
+    const scopedAge = scoped && "fetchedAt" in scoped ? at - Date.parse(scoped.fetchedAt || "") : 0;
     if (cached.source === "oauth_headers" || !Number.isFinite(scopedAge) || scopedAge < -5000 || scopedAge > CLAUDE_POLL_MS) {
       scopedLimit = { usedPercent: null, resetsAt: null };
     }
@@ -1109,8 +1125,8 @@ function readClaudeUsageCache({ maxAgeMs }) {
       fetchedAt: typeof cached.fetchedAt === "string" ? cached.fetchedAt : null,
       source: cached.source,
       attemptId: cached.attemptId,
-      fiveHour: normalizeClaudeLimit(cached.fiveHour),
-      weekAll: normalizeClaudeLimit(cached.weekAll),
+      fiveHour: normalizeClaudeLimit(cached.fiveHour, at),
+      weekAll: normalizeClaudeLimit(cached.weekAll, at),
       weekScoped: { ...scopedLimit, label: safeModelLabel(scoped?.label) || (cached.weekSonnet ? "Sonnet" : null) },
     };
   } catch {
@@ -1193,21 +1209,23 @@ function lastCodexRateLimitEvent(file) {
 
 function parseCodexRateLimitEvent(line) {
   try {
+    const at = Date.now();
     const row = JSON.parse(line), ts = Date.parse(row.timestamp || "");
-    if (row?.payload?.type !== "token_count" || !row.payload.rate_limits || !Number.isFinite(ts) || ts > nowMs + 5000 || ts < nowMs - 2*86400000) return null;
+    if (row?.payload?.type !== "token_count" || !row.payload.rate_limits || !Number.isFinite(ts) || ts > at + 5000 || ts < at - 2*86400000) return null;
     const windows = [row.payload.rate_limits.primary, row.payload.rate_limits.secondary].map(classifyCodexWindow).filter(Boolean);
     if (!windows.length) return null;
     const toLimit = kind => {
       const w = windows.find(w => w.kind === kind);
       if (!w) return null;
-      return Number.isFinite(w.resets_at) ? normalizeClaudeLimit({ usedPercent: w.used_percent, resetsAt: w.resets_at }) : { usedPercent: null, resetsAt: null };
+      return Number.isFinite(w.resets_at) ? normalizeClaudeLimit({ usedPercent: w.used_percent, resetsAt: w.resets_at }, at) : { usedPercent: null, resetsAt: null };
     };
     return { available: true, source: "session_record", fetchedAt: new Date(ts).toISOString(), fiveHour: toLimit("five"), week: toLimit("week") };
   } catch { return null; }
 }
 
 function chooseCodexObservation(official, recorded) {
-  const candidates = [official, recorded].filter(value => value?.available && !value.error && value.cache !== "stale" && isUsableObservation(value));
+  const at = Date.now();
+  const candidates = [official, recorded].filter(value => value?.available && !value.error && value.cache !== "stale" && isUsableObservation(value, at));
   return candidates.sort((a,b) => Date.parse(b.fetchedAt) - Date.parse(a.fetchedAt))[0] || official;
 }
 
@@ -1305,6 +1323,7 @@ function recoveryText(epochSeconds, remainingPercent, compact = false, preferRes
 }
 
 function buildText(summary) {
+  const reportedAt = Date.parse(summary.generatedAt);
   const c = summary.claude;
   const x = summary.codex;
   const codexPrimaryRemaining = remainingPercent(x.rateLimits?.primary?.used_percent);
@@ -1318,7 +1337,7 @@ function buildText(summary) {
   // the number is live.
   const codexAge = x.official?.source === "session_record"
     ? (LANG === "en" ? " (last record " : "（最後紀錄 ") + new Date(x.official.fetchedAt).toLocaleTimeString(T.locale, { hour: "2-digit", minute: "2-digit", hour12: false }) + (LANG === "en" ? ")" : "）")
-    : (x.official?.available && x.official.fetchedAt ? T.dataAge(formatAge(nowMs - Date.parse(x.official.fetchedAt))) : "");
+    : (x.official?.available && x.official.fetchedAt ? T.dataAge(formatAge(reportedAt - Date.parse(x.official.fetchedAt))) : "");
   // "no such window on this plan" is a different fact from "could not read it", and the
   // live endpoint can tell them apart: it reports the absent window explicitly.
   const codexNoFiveHour = x.official?.available === true && !x.official.fiveHour;
@@ -1328,7 +1347,7 @@ function buildText(summary) {
       ? `${T.fiveHour} ${T.noLimitOnPlan}`
       : `${T.fiveHour} ${formatPercent(codexPrimaryRemaining)} ${recoveryText(x.rateLimits?.primary?.resets_at, codexPrimaryRemaining, false, true)}`,
     `${T.oneWeek} ${formatPercent(codexSecondaryRemaining)} ${recoveryText(x.rateLimits?.secondary?.resets_at, codexSecondaryRemaining, true)}`,
-    T.claudeTitle + (c.official?.fetchedAt ? T.dataAge(formatAge(nowMs - Date.parse(c.official.fetchedAt))) : ""),
+    T.claudeTitle + (c.official?.fetchedAt ? T.dataAge(formatAge(reportedAt - Date.parse(c.official.fetchedAt))) : ""),
     `${T.fiveHour} ${formatPercent(claudeFiveRemaining)} ${recoveryText(c.official?.fiveHour?.resetsAt, claudeFiveRemaining, false, true)}`,
     `${T.oneWeek} ${formatPercent(claudeWeekRemaining)} ${recoveryText(c.official?.weekAll?.resetsAt, claudeWeekRemaining, false, true)}`,
     `${scopedLabel} ${formatPercent(claudeScopedRemaining)} ${recoveryText(c.official?.weekScoped?.resetsAt, claudeScopedRemaining, false, true)}`,
@@ -1972,8 +1991,9 @@ async function main() {
   if (process.argv.includes("--set-muse-ax")) return setMuseAxMain();
   if (process.argv.includes("--set-muse")) return setMuseMain();
   const [claude, codex, gemini] = await Promise.all([summarizeClaude(), summarizeCodex(), summarizeGemini()]);
+  const reportedAt = Date.now();
   const summary = enforceFreshUsage({
-    generatedAt: new Date().toISOString(),
+    generatedAt: new Date(reportedAt).toISOString(),
     windows: {
       hourStart: new Date(hourStartMs).toISOString(),
       weekStart: new Date(weekStartMs).toISOString(),
@@ -1982,7 +2002,7 @@ async function main() {
     codex,
     gemini,
     muse: summarizeMuse(),
-  });
+  }, reportedAt);
 
   if (process.argv.includes("--text")) {
     process.stdout.write(`${buildText(summary)}\n`);
@@ -2255,6 +2275,7 @@ struct Strings {
     let installSkillFailed: String
     let openWebsite: String
     let quit: String
+    let restart: String
     // Passed through to usage-summary.js --lang so its --text output matches the widget.
     let scriptLang: String
 
@@ -2316,6 +2337,7 @@ struct Strings {
         installSkillFailed: "Skill 安裝失敗",
         openWebsite: "說明網站",
         quit: "結束",
+        restart: "重新啟動小工具",
         scriptLang: "zh"
     )
 
@@ -2378,6 +2400,7 @@ struct Strings {
         installSkillFailed: "Skill install failed",
         openWebsite: "Help website",
         quit: "Quit",
+        restart: "Restart widget",
         scriptLang: "en"
     )
 
@@ -2729,6 +2752,64 @@ private enum Runtime {
     static let websiteURL = "https://github.com/rex19938291-gif/agent-usage-widget-skill"
 }
 
+// 判斷「看不見要不要重開」的純邏輯，--check-visibility 會把各種情況全跑一遍。
+struct VisibilityGuard {
+    static let lastRestartKey = "lastVisibilityRestart"
+    static let threshold = 3
+    static let minimumGap: TimeInterval = 300
+    private(set) var misses = 0
+
+    // 回傳 true 表示現在該重開。sinceLastRestart：距離上次自動重開幾秒；nil 是沒重開過，負數是時鐘被往回調。
+    mutating func step(visible: Bool, canJudge: Bool, busy: Bool, sinceLastRestart: TimeInterval?) -> Bool {
+        guard canJudge, !visible else { misses = 0; return false }
+        misses = min(misses + 1, Self.threshold)
+        guard misses == Self.threshold, !busy else { return false }
+        if let since = sinceLastRestart, since >= 0, since < Self.minimumGap { return false }
+        return true
+    }
+}
+
+// 螢幕現在顯示的是一般桌面還是全螢幕空間。公開 API 分不出「正在用全螢幕」和「視窗弄丟了」，
+// 所以唯讀查系統的空間清單；查不到就回 nil，由呼叫端當成無法判斷。
+private enum DesktopSpace {
+    private static let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+
+    static func isShowingDesktop(on screen: NSScreen) -> Bool? {
+        guard let skyLight, let connection = dlsym(skyLight, "CGSMainConnectionID"),
+              let copySpaces = dlsym(skyLight, "CGSCopyManagedDisplaySpaces"),
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        else { return nil }
+        let cid = unsafeBitCast(connection, to: (@convention(c) () -> Int32).self)()
+        let copy = unsafeBitCast(copySpaces, to: (@convention(c) (Int32) -> Unmanaged<CFArray>?).self)
+        guard let displays = copy(cid)?.takeRetainedValue() as? [[String: Any]] else { return nil }
+        let uuid = CGDisplayCreateUUIDFromDisplayID(id).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String }
+        return currentSpaceIsDesktop(displays, uuid: uuid)
+    }
+
+    // 純函式（可測）。type 0 是一般桌面，4 是全螢幕。螢幕共用空間時識別碼是 "Main"。
+    static func currentSpaceIsDesktop(_ displays: [[String: Any]], uuid: String?) -> Bool? {
+        let match = displays.first { $0["Display Identifier"] as? String == uuid }
+            ?? displays.first { $0["Display Identifier"] as? String == "Main" }
+        guard let current = match?["Current Space"] as? [String: Any], let type = current["type"] as? Int else { return nil }
+        return type == 0
+    }
+}
+
+// 自動重開的紀錄，事後查得到是哪一次、什麼時候。只寫時間與視窗位置。
+private enum VisibilityLog {
+    static func write(_ message: String) {
+        let url = URL(fileURLWithPath: Runtime.sourceRoot + "/visibility.log")
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(line.utf8))
+        } else {
+            try? Data(line.utf8).write(to: url)
+        }
+    }
+}
+
 // Start-at-login is a plain per-user LaunchAgent rather than SMAppService, because the
 // packaged app is ad-hoc signed and SMAppService ties registration to a stable signing
 // identity — it would break the moment the app is rebuilt.
@@ -2742,6 +2823,10 @@ private enum LoginItem {
 
     static var isEnabled: Bool { FileManager.default.fileExists(atPath: plistURL.path) }
 
+    // launchd 會把結束的小工具叫回來，所以選單要寫「重新啟動」而不是「結束」。
+    // 要真的載入了才算；只有設定檔在，按下去就不會回來。
+    static var keepsAlive: Bool { !Runtime.isPackaged && isEnabled && launchctl(["print", domain]) }
+
     // The packaged app launches its own binary. The source install goes through
     // run-widget.sh, which recompiles before launching — something the packaged app must
     // never do, since it ships without a Swift toolchain requirement.
@@ -2754,15 +2839,18 @@ private enum LoginItem {
         guard let program else {
             throw failure("could not resolve the widget's own executable path")
         }
-        let plist: [String: Any] = [
+        var plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [program],
+            "ProgramArguments": Runtime.isPackaged ? [program] : [program, "--supervise"],
             "RunAtLoad": true,
             // Aqua only: there is no desktop to draw on in an ssh or daemon context.
             "LimitLoadToSessionType": "Aqua",
             "StandardOutPath": "/tmp/agent-usage-widget-launchd.out.log",
             "StandardErrorPath": "/tmp/agent-usage-widget-launchd.err.log",
         ]
+        // 原始碼版的 run-widget.sh --supervise 會一直等到小工具結束，launchd 再把它叫回來。
+        // 打包版直接執行 App，下面的 bootout 會先結束自己，所以維持原本只在登入時啟動。
+        if !Runtime.isPackaged { plist["KeepAlive"] = true }
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try FileManager.default.createDirectory(
             at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -2771,13 +2859,16 @@ private enum LoginItem {
         // exactly the case when the plist is being rewritten to a new program path.
         launchctl(["bootout", domain])
         guard launchctl(["bootstrap", "gui/\(getuid())", plistURL.path]) else {
+            // 沒載入就不要留著設定檔，免得選單顯示已開啟。
+            try? FileManager.default.removeItem(at: plistURL)
             throw failure("launchctl refused to load \(plistURL.path)")
         }
     }
 
     static func disable() throws {
-        launchctl(["bootout", domain])
+        // 先刪檔再卸載：小工具若正好由 launchd 直接執行，卸載會結束自己，後面就來不及刪。
         if isEnabled { try FileManager.default.removeItem(at: plistURL) }
+        launchctl(["bootout", domain])
     }
 
     private static var domain: String { "gui/\(getuid())/\(label)" }
@@ -2787,8 +2878,9 @@ private enum LoginItem {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        // 直接丟掉輸出：launchctl print 會列出環境變數，裡面可能有登入憑證。
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()
@@ -3144,6 +3236,12 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
     private let divider = NSBox()
     private var timer: Timer?
     private var isRefreshing = false
+    // 使用者按「更新」時會去讀 Muse 設定頁並還原它的視窗；這段期間不能自動重開。
+    private var manualRefreshInFlight = false
+    private var visibilityGuard = VisibilityGuard()
+    private var visibilityTimer: Timer?
+    private var reportedUnknownSpace = false
+    private var drillSignal: DispatchSourceSignal?
     private var pendingManualRefresh = false
     private var activeRefreshToken: UUID?
     private var lastCompletedAt: Date?
@@ -3221,6 +3319,77 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         refresh(forceClaude: true)
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh(forceClaude: true) }
+        startVisibilityGuard()
+    }
+
+    // MARK: 看不見就自己重開
+    //
+    // 程式活著不代表桌面上看得到。每 10 秒問系統一次「這個視窗現在有沒有顯示」，連續 3 次沒有就整個重開。
+    // 重開而不是就地修：視窗被系統收進別的空間後，還會留下分隔線之類的殘骸，結束程式才會一起清掉。
+    private func startVisibilityGuard() {
+        visibilityTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.checkVisibility() }
+        // 演習：`pkill -USR1 -x AgentUsageWidget` 會故意弄丟視窗，用來驗證真的會自己回來。
+        signal(SIGUSR1, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        source.setEventHandler { [weak self] in
+            VisibilityLog.write("演習：故意把視窗弄丟")
+            self?.panel.orderOut(nil)
+        }
+        source.resume()
+        drillSignal = source
+    }
+
+    private func checkVisibility() {
+        let last = UserDefaults.standard.object(forKey: VisibilityGuard.lastRestartKey) as? Date
+        let restart = visibilityGuard.step(visible: isPanelOnScreen(), canJudge: canJudgeVisibility(),
+                                           busy: manualRefreshInFlight,
+                                           sinceLastRestart: last.map { Date().timeIntervalSince($0) })
+        if restart { relaunchBecauseInvisible() }
+    }
+
+    private func isPanelOnScreen() -> Bool {
+        guard !panel.styleMask.contains(.fullScreen),
+              NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }),
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        return windows.contains { ($0[kCGWindowNumber as String] as? Int) == panel.windowNumber }
+    }
+
+    // 螢幕睡著、鎖定、切到別的使用者、正在用全螢幕 App 時，看不到是正常的，不能拿來判斷。
+    // 全螢幕期間真的弄丟，會在回到一般桌面約 30 秒後修好——那時才看得到桌面，也才有差。
+    private func canJudgeVisibility() -> Bool {
+        guard !NSScreen.screens.isEmpty, CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true else { return false }
+        guard session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) }) ?? NSScreen.screens[0]
+        guard let onDesktop = DesktopSpace.isShowingDesktop(on: screen) else {
+            if !reportedUnknownSpace {
+                reportedUnknownSpace = true
+                VisibilityLog.write("查不到目前是桌面還是全螢幕，自動檢查停用")
+            }
+            return false
+        }
+        return onDesktop
+    }
+
+    private func relaunchBecauseInvisible() {
+        // 先安排好接手的人，才結束自己；安排不成就留著，下次再試。
+        // launchd 通常會立刻重開；15 秒後這一手只在 launchd 沒接手時才有作用（已經在跑就什麼都不做）。
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", "sleep 15; exec /usr/bin/open -g \"$1\"", "sh", Bundle.main.bundlePath]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        do { try helper.run() } catch {
+            VisibilityLog.write("桌面上看不到小工具，但安排重開失敗，先不結束")
+            return
+        }
+        UserDefaults.standard.set(Date(), forKey: VisibilityGuard.lastRestartKey)
+        UserDefaults.standard.synchronize()
+        VisibilityLog.write("程式還在但桌面上看不到，自動重開（視窗 \(panel.frame)）")
+        exit(0)
     }
 
     // Stretchable rounded mask: it clips the glass to the corner radius AND gives the
@@ -3245,7 +3414,13 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         // even though it is transparent. Still far below .normal, so real app windows keep
         // covering the widget as before.
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        // .fullScreenNone is what keeps macOS from pulling the panel into a Split View tile.
+        // Without it the window server tags this panel as tileable like any app window: on
+        // 2026-12-23 two full-screen spaces were merged in Mission Control, the panel was taken
+        // as a tile, and when that tile dissolved it belonged to no space at all — the process
+        // kept running with nothing on the desktop. (.fullScreenDisallowsTiling alone does not
+        // clear the tag; measured.)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // No shadow and no rim: the panel is a borderless, see-through pane.
@@ -3677,7 +3852,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         }
         menu.addItem(item(strings.openWebsite, #selector(openWebsite)))
         menu.addItem(.separator())
-        menu.addItem(item(strings.quit, #selector(quit)))
+        menu.addItem(item(LoginItem.keepsAlive ? strings.restart : strings.quit, #selector(quit)))
     }
 
     private func item(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -3764,6 +3939,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
             return
         }
         isRefreshing = true
+        manualRefreshInFlight = manual
         let token = UUID()
         activeRefreshToken = token
         beginLoadingUI()
@@ -3912,6 +4088,7 @@ final class UsageWidget: NSObject, NSApplicationDelegate {
         guard token == activeRefreshToken else { return }
         activeRefreshToken = nil
         isRefreshing = false
+        manualRefreshInFlight = false
         refreshButton.alphaValue = 1
         if pendingManualRefresh {
             pendingManualRefresh = false
@@ -4316,6 +4493,43 @@ func runHeadless(_ command: String) -> Never {
             exit(1)
         }
         print("\nmuse ax: all checks ok")
+    case "--check-visibility":
+        // 每一步 32 種輸入（看得到嗎×能判斷嗎×忙嗎×距上次重開多久），連續 4 步全部排列組合跑一遍。
+        let gaps: [TimeInterval?] = [nil, -5, 299, 300]
+        var inputs: [(visible: Bool, canJudge: Bool, busy: Bool, since: TimeInterval?)] = []
+        for v in [true, false] { for j in [true, false] { for b in [true, false] { for g in gaps { inputs.append((v, j, b, g)) } } } }
+        var sequences = 0, restarts = 0, wrong = 0
+        func explore(_ state: VisibilityGuard, _ history: [Bool], _ depth: Int) {
+            if depth == 0 { sequences += 1; return }
+            for input in inputs {
+                var next = state
+                let got = next.step(visible: input.visible, canJudge: input.canJudge, busy: input.busy, sinceLastRestart: input.since)
+                let seen = history + [input.canJudge && !input.visible]
+                let lost = seen.count >= 3 && seen.suffix(3).allSatisfy { $0 }
+                let tooSoon = input.since == 299
+                if got != (lost && !input.busy && !tooSoon) { wrong += 1 }
+                if got { restarts += 1 }
+                explore(next, seen, depth - 1)
+            }
+        }
+        explore(VisibilityGuard(), [], 4)
+        func display(_ id: String, _ type: Int?) -> [String: Any] {
+            ["Display Identifier": id, "Current Space": type.map { ["type": $0] } ?? [:]]
+        }
+        let spaceCases: [(String, [[String: Any]], String?, Bool?)] = [
+            ("一般桌面", [display("A", 0)], "A", true), ("全螢幕", [display("A", 4)], "A", false),
+            ("另一台螢幕全螢幕", [display("B", 4), display("A", 0)], "A", true),
+            ("這台全螢幕、另一台桌面", [display("B", 0), display("A", 4)], "A", false),
+            ("共用空間、桌面", [display("Main", 0)], "A", true), ("共用空間、全螢幕", [display("Main", 4)], nil, false),
+            ("清單空的", [], "A", nil), ("沒有類型", [display("A", nil)], "A", nil), ("找不到這台", [display("B", 0)], "A", nil),
+        ]
+        for (name, displays, uuid, want) in spaceCases where DesktopSpace.currentSpaceIsDesktop(displays, uuid: uuid) != want {
+            wrong += 1
+            print("space case wrong: \(name)")
+        }
+        print("space cases: \(spaceCases.count), now on desktop: \(NSScreen.screens.first.flatMap { DesktopSpace.isShowingDesktop(on: $0) }.map(String.init) ?? "unknown")")
+        print("visibility guard: \(sequences) sequences, \(restarts) restarts, \(wrong) wrong")
+        exit(wrong == 0 && restarts > 0 ? 0 : 1)
     case "--status":
         print("version: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")")
         print("packaged: \(Runtime.isPackaged)")
@@ -4361,39 +4575,63 @@ APP="$BUILD_DIR/AgentUsageWidget.app"
 SOURCE="$ROOT/Sources/AgentUsageWidget/main.swift"
 STAMP_FILE="$BUILD_DIR/.source-stamp"
 
-mkdir -p "$BUILD_DIR" "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$BUILD_DIR"
+STAGING="$BUILD_DIR/staging-app"
+
+# 在旁邊編好、簽好、驗過，最後才換上去；任何一步失敗，舊的都原封不動。
+build_app() {
+  # 最低系統版本要寫死：不寫的話編譯器會自己猜，2026-12-23 在 macOS 27.3 上猜成 28.0，
+  # 系統就拒絕開啟（open 回 -10825）。
+  swiftc -O -target "$(uname -m)-apple-macos13.0" -o "$BIN" "$SOURCE" || return 1
+  rm -rf "$STAGING" || return 1
+  if [[ -d "$APP" ]]; then cp -Rp "$APP" "$STAGING" || return 1; fi
+  mkdir -p "$STAGING/Contents/MacOS" "$STAGING/Contents/Resources" || return 1
+  rm -f "$STAGING/Contents/MacOS/AgentUsageWidget" || return 1
+  cp "$BIN" "$STAGING/Contents/MacOS/AgentUsageWidget" || return 1
+  cp "$ROOT/App/Info.plist" "$STAGING/Contents/Info.plist" || return 1
+  # 對整個 .app 重新做 ad hoc 簽章（連結器只簽了執行檔本身，放進 bundle 後簽章與內容不符）。
+  codesign --force --sign - "$STAGING" || return 1
+  codesign -v "$STAGING" || return 1
+  rm -rf "$BUILD_DIR/previous-app" || return 1
+  if [[ -d "$APP" ]]; then mv "$APP" "$BUILD_DIR/previous-app" || return 1; fi
+  if ! mv "$STAGING" "$APP"; then
+    [[ -d "$BUILD_DIR/previous-app" ]] && mv "$BUILD_DIR/previous-app" "$APP"
+    return 1
+  fi
+  printf '%s\n' "$STAMP" > "$STAMP_FILE"
+}
+
+app_ok() { [[ -x "$APP/Contents/MacOS/AgentUsageWidget" ]] && codesign -v "$APP" >/dev/null 2>&1; }
+
+# 上次換檔換到一半被中斷：App 不在但前一版還在，先搬回來。
+if [[ ! -d "$APP" && -d "$BUILD_DIR/previous-app" ]]; then mv "$BUILD_DIR/previous-app" "$APP" || true; fi
+
 # 原始碼與 App 設定檔都沒變、App 還在而且簽章有效，就直接啟動，不重新編譯。
 # 原因：這裡用的是 ad hoc 簽章，系統「輔助使用」授權綁的是執行檔的雜湊。同一份原始碼、同一個編譯器編出來的檔相同
 # （2026-12-11 實測），但 Xcode／命令列工具一更新，下次開機重編出來的檔就不同，授權會無聲失效。
-STAMP="$(cat "$SOURCE" "$ROOT/App/Info.plist" | shasum -a 256 | cut -d' ' -f1)"
-if [[ -x "$APP/Contents/MacOS/AgentUsageWidget" && -f "$STAMP_FILE" && "$(cat "$STAMP_FILE")" == "$STAMP" ]] \
-   && codesign -v "$APP" >/dev/null 2>&1; then
+STAMP="$(cat "$SOURCE" "$ROOT/App/Info.plist" 2>/dev/null | shasum -a 256 | cut -d' ' -f1 || true)"
+if app_ok && [[ -f "$STAMP_FILE" && "$(cat "$STAMP_FILE")" == "$STAMP" ]]; then
   echo "原始碼沒變，沿用已編好的 AgentUsageWidget.app（輔助使用授權不受影響）。"
-else
-  swiftc -O -o "$BIN" "$SOURCE"
-  # 先刪舊執行檔再複製：直接覆蓋同一個檔案時，系統仍記著舊簽章，執行時會被強制結束。
-  rm -f "$APP/Contents/MacOS/AgentUsageWidget"
-  cp "$BIN" "$APP/Contents/MacOS/AgentUsageWidget"
-  cp "$ROOT/App/Info.plist" "$APP/Contents/Info.plist"
-  # 對整個 .app 重新做 ad hoc 簽章（連結器只簽了執行檔本身，放進 bundle 後簽章與內容不符），
-  # 簽完驗證，失敗就停，不啟動簽章失效的 App。
-  codesign --force --sign - "$APP"
-  if ! codesign -v "$APP"; then
-    echo "AgentUsageWidget.app 簽章驗證失敗，未啟動。" >&2
-    exit 1
-  fi
-  printf '%s\n' "$STAMP" > "$STAMP_FILE"
+elif build_app; then
+  # 換檔後，還開著的舊版已經不是這個 App 了，open -W 接不上它；關掉，由下面開新版。
+  pkill -f "^$APP/Contents/MacOS/AgentUsageWidget\$" 2>/dev/null && sleep 1 || true
   echo "已重新編譯 AgentUsageWidget.app；如果有用到 Muse 按鈕讀取，要到 系統設定 > 隱私權與安全性 > 輔助使用 把 AgentUsageWidget 關掉再打開一次。"
+elif app_ok; then
+  # 例如 Xcode 更新後還沒同意條款、磁碟滿：不能讓小工具整個消失，舊的還能用就先用舊的。
+  echo "重新編譯失敗，先沿用舊的 AgentUsageWidget.app。" >&2
+else
+  echo "重新編譯失敗，也沒有可用的舊版，未啟動。" >&2
+  # launchd 會一直重試；隔 10 分鐘再編一次，不要每 10 秒編一次。
+  if [[ "${1:-}" == "--supervise" ]]; then sleep "${AGENT_USAGE_WIDGET_RETRY_SECONDS:-600}"; fi
+  exit 1
 fi
 
-if command -v pgrep >/dev/null 2>&1 && pgrep -x AgentUsageWidget >/dev/null 2>&1; then
-  echo "AgentUsageWidget is already running."
-  exit 0
-fi
-
-if ! open -n "$APP"; then
-  nohup "$APP/Contents/MacOS/AgentUsageWidget" >/tmp/agent-usage-widget.log 2>&1 &
-  echo "Started AgentUsageWidget with PID $!."
+# --supervise（launchd 用）：等到小工具結束才返回，launchd 的 KeepAlive 就會把它叫回來。
+# 已經在跑時 open -W 會接上那一份繼續等，不會開第二份；-g 不搶前景。
+if [[ "${1:-}" == "--supervise" ]]; then
+  open -g -W "$APP" || exec "$APP/Contents/MacOS/AgentUsageWidget"
+else
+  open -g "$APP"
 fi
 RUN
 
@@ -4414,10 +4652,13 @@ cat > "$LAUNCH_AGENT" <<PLIST
     <string>HOME=$HOME</string>
     <string>PATH=/usr/bin:/bin:/usr/sbin:/sbin</string>
     <string>$INSTALL_DIR/run-widget.sh</string>
+    <string>--supervise</string>
   </array>
   <key>WorkingDirectory</key>
   <string>$INSTALL_DIR</string>
   <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
   <true/>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -4438,7 +4679,16 @@ if [[ "${AGENT_USAGE_WIDGET_SKIP_LAUNCH:-0}" != "1" ]]; then
 
   uid="$(id -u)"
   launchctl bootout "gui/$uid/$APP_LABEL" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$uid" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
+  # 剛 bootout 完馬上 bootstrap 可能被拒絕；重試，還是不行就講出來，不要假裝裝好了。
+  loaded=0
+  for _ in 1 2 3 4 5; do
+    if launchctl bootstrap "gui/$uid" "$LAUNCH_AGENT" >/dev/null 2>&1; then loaded=1; break; fi
+    sleep 1
+  done
+  if [[ "$loaded" != "1" ]]; then
+    echo "自動守護沒有載入成功：小工具這次會顯示，但關掉或當掉不會自己回來。" >&2
+    exit 1
+  fi
 fi
 
 echo "Installed Agent Usage Widget at $INSTALL_DIR"
